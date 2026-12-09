@@ -1,0 +1,19 @@
+# pixi environments
+.pixi/*
+.*
+!.pixi/config.toml
+!.gitignore
+!.gitattributes
+
+openspec
+
+# build artifacts
+build/
+dist/
+*.egg-info/
+src/*.egg-info/
+
+# python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

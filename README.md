@@ -1,0 +1,292 @@
+# con_dag
+
+English | [简体中文](README.zh-CN.md)
+
+A lightweight **in-process** workflow engine driven by plain YAML. Define nodes as ordinary Python callables, wire them with named dependencies, and run the DAG with a single call — no distributed scheduler, no serialization layer, no framework-managed artifacts.
+
+```python
+import con_dag
+
+result = con_dag.run("workflow.yaml")
+```
+
+## Why con_dag
+
+Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distributed, persistent, retry-heavy pipelines. That design carries weight: artifacts must pass through the framework's own storage/serialization, execution is often out-of-process, and the YAML surface leaks framework concepts.
+
+`con_dag` targets the opposite end of the spectrum:
+
+- **In-process objects, direct transfer** — node outputs are passed to downstream nodes as plain Python objects. Nothing is serialized.
+- **Plain YAML + your own Python operators** — the workflow file only contains node names, `_target_` pointers, static parameters and dependencies.
+- **Hydra for construction, networkx for graph logic, and a tiny execution engine** — each part does one job.
+
+## Features
+
+- **One entry point**: `con_dag.run("workflow.yaml")` parses, builds, validates and executes.
+- **Layered API**: `Workflow.load(path)` builds and exposes `.graph`, `.nodes` and `.topological_order`; `Workflow.run()` executes.
+- **Automatic `_partial_` injection**: users never write Hydra-internal keys; static parameters are bound to the callable at build time and never executed early.
+- **Named dependency mapping**: `inputs: {param: upstream_node}` — explicit and stable against signature reordering.
+- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
+- **Deterministic execution**: serial topological order, each node executed exactly once.
+- **Fail-fast**: the first node exception aborts the run (no retries, no partial results), wrapped with the failing node name.
+- **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
+
+## Requirements
+
+- Python 3.12
+- [pixi](https://pixi.sh) (recommended environment manager for this repo)
+- Runtime dependencies: `hydra-core >=1.3.8,<2`, `networkx >=3.7,<4`
+
+## Installation
+
+From PyPI (standard wheel):
+
+```bash
+pip install con_dag
+```
+
+For development, using pixi (installs the package in editable mode together with its dependencies):
+
+```bash
+pixi install
+```
+
+Or with pip:
+
+```bash
+pip install -e ".[dev]"
+```
+
+## Quick start
+
+Create `nodes.py`:
+
+```python
+from pathlib import Path
+
+
+def load_text(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8")
+
+
+def uppercase(text: str) -> str:
+    return text.upper()
+
+
+def save_text(text: str, path: str) -> str:
+    Path(path).write_text(text, encoding="utf-8")
+    return path
+```
+
+Create `workflow.yaml`:
+
+```yaml
+nodes:
+  load:
+    _target_: nodes.load_text
+    path: input.txt
+  transform:
+    _target_: nodes.uppercase
+    inputs:
+      text: load          # pass the output of `load` as the `text` argument
+  save:
+    _target_: nodes.save_text
+    inputs:
+      text: transform
+    path: output.txt      # static parameter
+
+outputs: [save]           # only expose `save` in the return value
+```
+
+Run it:
+
+```python
+import con_dag
+
+result = con_dag.run("workflow.yaml")
+print(result)  # {'save': 'output.txt'}
+```
+
+Layered usage:
+
+```python
+import con_dag
+
+wf = con_dag.Workflow.load("workflow.yaml")  # parse → instantiate → build → validate
+print(wf.topological_order)                  # ['load', 'transform', 'save']
+print(wf.graph)                              # networkx.DiGraph
+print(wf.run())
+```
+
+See [examples/](examples/) for a runnable pipeline.
+
+## YAML reference
+
+### Top level
+
+| Key | Required | Description |
+|---|---|---|
+| `nodes` | yes | Mapping of node name → node configuration (must be non-empty). |
+| `outputs` | no | List of node names. If omitted, `run()` returns results for all nodes; if present, only the listed subset is returned. |
+
+### Node configuration
+
+| Key | Required | Description |
+|---|---|---|
+| `_target_` | yes | Dotted path to an importable Python callable (function, or class). |
+| `inputs` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
+| *other keys* | no | Every other key is a static parameter, bound to the callable at build time. |
+
+```yaml
+nodes:
+  node_name:
+    _target_: pkg.module.function
+    inputs:
+      parameter_name: upstream_node_name
+    static_parameter: value
+```
+
+### Dependency semantics
+
+- An entry `parameter: upstream` creates a directed edge `upstream → current node`.
+- `inputs` is the **only** mechanism for passing data between nodes at runtime.
+- OmegaConf interpolations (`${...}`) work for reusing static configuration within the same file, but runtime values must flow through `inputs`.
+
+## Node contract
+
+A node is any callable:
+
+- **Function node** — `_target_` points to a function. Static parameters and `inputs` are merged into one keyword-argument call.
+- **Class node** — `_target_` points to a class. Calling the node constructs an instance: static parameters and `inputs` are both passed to `__init__`. Construction is deferred to execution time, so no object is created during `Workflow.load()`.
+
+```python
+class Multiplier:
+    def __init__(self, factor=2):
+        self.factor = factor
+
+
+def apply_multiplier(multiplier, value):
+    return value * multiplier.factor
+```
+
+```yaml
+nodes:
+  a:
+    _target_: nodes.load_value      # value: 4
+  m:
+    _target_: nodes.Multiplier      # constructed at execution time
+    factor: 3
+  out:
+    _target_: nodes.apply_multiplier
+    inputs:
+      multiplier: m
+      value: a
+```
+
+### Build-time signature validation
+
+Before execution, `Workflow.load()` validates each node with `inspect.signature`:
+
+1. Every `inputs` parameter name must exist in the signature.
+2. Every static parameter must be accepted by the signature.
+3. Every parameter without a default must be provided by `inputs` or a static parameter.
+4. A `**kwargs` signature accepts arbitrary extra parameters.
+5. If the signature is not readable (e.g. some C extensions), validation is skipped and errors surface at call time.
+
+Validation failures raise `ConfigError` with the node name.
+
+## API
+
+| API | Description |
+|---|---|
+| `con_dag.run(yaml_path) -> dict` | Convenience wrapper for `Workflow.load(yaml_path).run()`. |
+| `Workflow.load(yaml_path) -> Workflow` | Parse, instantiate and validate; no node is executed. |
+| `Workflow.run() -> dict` | Execute in topological order; return the full context or the declared `outputs` subset. |
+| `Workflow.graph` | Built `networkx.DiGraph`. |
+| `Workflow.nodes` | Mapping of node name → `Node`. |
+| `Workflow.topological_order` | Node names in dependency order. |
+
+## Error model
+
+| Exception | Raised when |
+|---|---|
+| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, static/`inputs` name conflicts. |
+| `GraphError` | Unknown `inputs` references, dependency cycles, unknown `outputs`. |
+| `NodeExecutionError` | During execution; carries `node_name` and the original exception (`__cause__`). |
+
+All exceptions inherit from `ConDagError`.
+
+## Execution semantics
+
+- Nodes run serially in topological order.
+- Each node is called exactly once.
+- The first exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
+- `run()` returns a `{node_name: result}` mapping — or the `outputs` subset declared in YAML.
+
+## Non-goals
+
+- Parallel execution (threads/processes)
+- Retries, timeouts, caching, resumable runs
+- Conditional branches / control flow, multiple outputs per node
+- CLI and UI
+
+## How it works
+
+```
+YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+_partial_)──▶ callables
+                                                          │
+                                             networkx DiGraph + validation
+                                                          │
+                                          serial topological execution engine
+```
+
+| Module | Responsibility |
+|---|---|
+| `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
+| `graph.py` | DAG construction, static validation, topological order |
+| `engine.py` | Serial execution loop, `inputs` injection, fail-fast |
+| `errors.py` | Exception types |
+
+The library deliberately avoids Hydra's global `compose`/`initialize` APIs: it uses `OmegaConf.load` and `hydra.utils.instantiate`, so it can be embedded in an application that already uses Hydra.
+
+## Project layout
+
+```
+con_dag/
+├── src/con_dag/       # library
+├── tests/             # pytest suite
+├── examples/          # runnable example pipeline
+├── openspec/          # change proposals and specs
+├── pixi.toml          # environment and tasks
+└── pyproject.toml     # package metadata
+```
+
+## Development
+
+```bash
+pixi run test
+```
+
+## Building and publishing
+
+The package uses a standard `src` layout with a PEP 517/621 `pyproject.toml` (`setuptools` backend), so it builds
+into a regular `sdist` + wheel and can be uploaded to PyPI.
+
+```bash
+# 1. build dist/con_dag-<version>.tar.gz and dist/con_dag-<version>-py3-none-any.whl
+pixi run -e build build
+
+# 2. validate the metadata
+pixi run -e build check-dist
+
+# 3. upload (credentials from ~/.pypirc or TWINE_USERNAME / TWINE_PASSWORD)
+pixi run -e build publish-test   # TestPyPI first
+pixi run -e build publish        # PyPI
+```
+
+Bump the version in both `pyproject.toml` and `pixi.toml` before publishing. `build/`, `dist/` and `*.egg-info/`
+are git-ignored.
+
+## License
+
+Not declared yet.

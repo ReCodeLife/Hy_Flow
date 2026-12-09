@@ -1,0 +1,291 @@
+# con_dag
+
+[English](README.md) | 简体中文
+
+一个由纯 YAML 驱动的**轻量进程内**工作流引擎。用普通 Python callable 定义节点，通过命名依赖把它们连成 DAG，一行调用完成执行——没有分布式调度器、没有序列化层、没有框架托管的中间产物。
+
+```python
+import con_dag
+
+result = con_dag.run("workflow.yaml")
+```
+
+## 为什么需要 con_dag
+
+常见的工作流编排器（Prefect、Dagster、Airflow 等）面向分布式、持久化、重试密集的流水线。这类设计带来额外负担：节点产物必须经过框架自己的存储/序列化机制，执行往往跨进程，YAML 语法里还会出现框架内部概念。
+
+`con_dag` 面向相反的极端场景：
+
+- **进程内对象直传**——节点输出以普通 Python 对象直接交给下游节点，不做任何序列化。
+- **纯 YAML + 自定义 Python 算子**——工作流文件只包含节点名、`_target_` 指针、静态参数和依赖关系。
+- **Hydra 负责构建、networkx 负责图逻辑、自研引擎负责执行**——各司其职。
+
+## 特性
+
+- **单一入口**：`con_dag.run("workflow.yaml")` 完成解析、构建、校验与执行。
+- **分层 API**：`Workflow.load(path)` 完成构建并暴露 `.graph`、`.nodes`、`.topological_order`；`Workflow.run()` 执行。
+- **自动注入 `_partial_`**：用户永远不需要书写 Hydra 内部键；静态参数在构建期绑定到 callable，绝不提前执行。
+- **命名依赖映射**：`inputs: {形参名: 上游节点名}`，语义显式，上游签名重排不影响下游。
+- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
+- **确定性执行**：按拓扑序串行执行，每个节点恰好执行一次。
+- **fail-fast**：任一节点抛异常立即终止（无重试、无部分结果），异常携带出错节点名。
+- **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
+
+## 环境要求
+
+- Python 3.12
+- [pixi](https://pixi.sh)（本仓库推荐的环境管理工具）
+- 运行时依赖：`hydra-core >=1.3.8,<2`、`networkx >=3.7,<4`
+
+## 安装
+
+从 PyPI 安装（标准 wheel）：
+
+```bash
+pip install con_dag
+```
+
+开发时使用 pixi（以 editable 方式安装包及其依赖）：
+
+```bash
+pixi install
+```
+
+或使用 pip：
+
+```bash
+pip install -e ".[dev]"
+```
+
+## 快速开始
+
+创建 `nodes.py`：
+
+```python
+from pathlib import Path
+
+
+def load_text(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8")
+
+
+def uppercase(text: str) -> str:
+    return text.upper()
+
+
+def save_text(text: str, path: str) -> str:
+    Path(path).write_text(text, encoding="utf-8")
+    return path
+```
+
+创建 `workflow.yaml`：
+
+```yaml
+nodes:
+  load:
+    _target_: nodes.load_text
+    path: input.txt
+  transform:
+    _target_: nodes.uppercase
+    inputs:
+      text: load          # 把 load 的输出作为 text 实参传入
+  save:
+    _target_: nodes.save_text
+    inputs:
+      text: transform
+    path: output.txt      # 静态参数
+
+outputs: [save]           # 返回值只暴露 save
+```
+
+运行：
+
+```python
+import con_dag
+
+result = con_dag.run("workflow.yaml")
+print(result)  # {'save': 'output.txt'}
+```
+
+分层用法：
+
+```python
+import con_dag
+
+wf = con_dag.Workflow.load("workflow.yaml")  # 解析 → 实例化 → 构图 → 校验
+print(wf.topological_order)                  # ['load', 'transform', 'save']
+print(wf.graph)                              # networkx.DiGraph
+print(wf.run())
+```
+
+可直接运行的示例见 [examples/](examples/)。
+
+## YAML 参考
+
+### 顶层字段
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `nodes` | 是 | 节点名 → 节点配置的映射，不能为空。 |
+| `outputs` | 否 | 节点名列表。省略时 `run()` 返回全部节点结果；声明时只返回列表中的子集。 |
+
+### 节点配置
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `_target_` | 是 | 指向可导入 Python callable（函数或类）的点分路径。 |
+| `inputs` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
+| *其余字段* | 否 | 全部作为静态参数，在构建期绑定到 callable。 |
+
+```yaml
+nodes:
+  node_name:
+    _target_: pkg.module.function
+    inputs:
+      parameter_name: upstream_node_name
+    static_parameter: value
+```
+
+### 依赖语义
+
+- 一条 `形参: 上游节点` 记录生成一条有向边 `上游 → 当前节点`。
+- `inputs` 是节点间**唯一**的运行时数据传递方式。
+- OmegaConf 插值（`${...}`）可用于同文件静态配置复用，但运行时值必须通过 `inputs` 流动。
+
+## 节点契约
+
+节点可以是任意 callable：
+
+- **函数节点**——`_target_` 指向函数。静态参数与 `inputs` 合并为一次关键字调用。
+- **类节点**——`_target_` 指向类。调用节点即构造实例：静态参数与 `inputs` 都传给 `__init__`。构造被推迟到执行期，`Workflow.load()` 期间不会创建任何对象。
+
+```python
+class Multiplier:
+    def __init__(self, factor=2):
+        self.factor = factor
+
+
+def apply_multiplier(multiplier, value):
+    return value * multiplier.factor
+```
+
+```yaml
+nodes:
+  a:
+    _target_: nodes.load_value      # value: 4
+  m:
+    _target_: nodes.Multiplier      # 执行期才构造
+    factor: 3
+  out:
+    _target_: nodes.apply_multiplier
+    inputs:
+      multiplier: m
+      value: a
+```
+
+### 构建期签名校验
+
+执行前，`Workflow.load()` 会用 `inspect.signature` 校验每个节点：
+
+1. `inputs` 的每个形参名必须存在于签名中。
+2. 每个静态参数必须被签名接受。
+3. 无默认值的参数必须由 `inputs` 或静态参数提供。
+4. 签名含 `**kwargs` 时，任意多余参数放行。
+5. 签名不可读（如部分 C 扩展）时跳过校验，错误在执行期自然暴露。
+
+校验失败抛出 `ConfigError`，并携带节点名。
+
+## API
+
+| API | 说明 |
+|---|---|
+| `con_dag.run(yaml_path) -> dict` | `Workflow.load(yaml_path).run()` 的便捷封装。 |
+| `Workflow.load(yaml_path) -> Workflow` | 解析、实例化并校验，不执行任何节点。 |
+| `Workflow.run() -> dict` | 按拓扑序执行，返回全量上下文或 `outputs` 声明的子集。 |
+| `Workflow.graph` | 构建完成的 `networkx.DiGraph`。 |
+| `Workflow.nodes` | 节点名 → `Node` 的映射。 |
+| `Workflow.topological_order` | 满足依赖约束的节点名序列。 |
+
+## 错误模型
+
+| 异常 | 触发场景 |
+|---|---|
+| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、静态参数与 `inputs` 同名冲突。 |
+| `GraphError` | `inputs` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
+| `NodeExecutionError` | 执行期；携带 `node_name` 与原始异常（`__cause__`）。 |
+
+所有异常均继承自 `ConDagError`。
+
+## 执行语义
+
+- 节点按拓扑序串行执行。
+- 每个节点恰好调用一次。
+- 第一个异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
+- `run()` 返回 `{节点名: 结果}` 映射，或 YAML 中声明的 `outputs` 子集。
+
+## 非目标
+
+- 并行执行（线程/进程）
+- 重试、超时、缓存、断点续跑
+- 条件分支/控制流、单节点多输出
+- CLI 与可视化界面
+
+## 实现原理
+
+```
+YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+_partial_)──▶ callable
+                                                          │
+                                                networkx DiGraph + 构图校验
+                                                          │
+                                                  串行拓扑序执行引擎
+```
+
+| 模块 | 职责 |
+|---|---|
+| `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
+| `graph.py` | DAG 构建、静态校验、拓扑序 |
+| `engine.py` | 串行执行循环、`inputs` 注入、fail-fast |
+| `errors.py` | 异常类型 |
+
+库刻意不使用 Hydra 的全局 `compose`/`initialize` API，而是采用 `OmegaConf.load` + `hydra.utils.instantiate`，因此可以嵌入到已经使用 Hydra 的应用中而不产生全局状态冲突。
+
+## 项目结构
+
+```
+con_dag/
+├── src/con_dag/       # 库源码
+├── tests/             # pytest 测试
+├── examples/          # 可运行示例流水线
+├── openspec/          # 变更提案与规格
+├── pixi.toml          # 环境与任务
+└── pyproject.toml     # 包元数据
+```
+
+## 开发
+
+```bash
+pixi run test
+```
+
+## 构建与发布
+
+项目采用标准 `src` 布局和符合 PEP 517/621 的 `pyproject.toml`（`setuptools` 后端），可构建为常规的
+`sdist` + wheel 并发布到 PyPI。
+
+```bash
+# 1. 构建 dist/con_dag-<version>.tar.gz 与 dist/con_dag-<version>-py3-none-any.whl
+pixi run -e build build
+
+# 2. 校验元数据
+pixi run -e build check-dist
+
+# 3. 上传（凭据来自 ~/.pypirc 或 TWINE_USERNAME / TWINE_PASSWORD）
+pixi run -e build publish-test   # 先发 TestPyPI
+pixi run -e build publish        # 再发 PyPI
+```
+
+发布前请同时修改 `pyproject.toml` 与 `pixi.toml` 中的版本号。`build/`、`dist/`、`*.egg-info/` 已被 git 忽略。
+
+## 许可证
+
+尚未声明。

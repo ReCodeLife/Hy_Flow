@@ -1,0 +1,17 @@
+# load → transform → save
+nodes:
+  load:
+    _target_: examples.example_nodes.load_text
+    path: examples/input.txt
+  transform:
+    _target_: examples.example_nodes.uppercase
+    inputs:
+      text: load
+  save:
+    _target_: examples.example_nodes.save_text
+    inputs:
+      text: transform
+    path: examples/output.txt
+
+# 只对外暴露 save 的结果；删除该行则返回全部节点结果
+outputs: [save]

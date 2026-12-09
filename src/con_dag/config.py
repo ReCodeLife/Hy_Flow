@@ -1,0 +1,192 @@
+"""workflow-config：YAML 加载、节点解析、实例化与签名校验。
+
+职责边界：
+- 用 ``OmegaConf.load`` 读取 YAML（不使用 Hydra compose/initialize，避免全局状态）
+- 用 ``hydra.utils.instantiate`` 解析 ``_target_``，库内自动注入 ``_partial_: true``
+- 构建阶段只获取 callable 与绑定静态参数，绝不执行节点逻辑
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
+
+from .errors import ConfigError
+
+#: 节点配置中的保留键，其余键一律视为静态参数
+RESERVED_KEYS = frozenset({"_target_", "inputs"})
+
+#: 可作为关键字传入的形参种类
+_KEYWORD_KINDS = (
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+)
+
+
+@dataclass
+class Node:
+    """一个已完成实例化的节点。
+
+    - ``fn``：绑定了静态参数的 callable（``functools.partial``），构建期未执行
+    - ``inputs``：形参名 → 上游节点名
+    - ``static_kwargs``：节点配置中除保留键外的所有键
+    """
+
+    name: str
+    fn: Callable[..., Any]
+    inputs: dict[str, str] = field(default_factory=dict)
+    static_kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+def load_workflow(yaml_path: str) -> tuple[dict[str, Node], list[str] | None]:
+    """读取 YAML，解析全部节点，返回 ``(nodes, outputs)``。
+
+    ``outputs`` 为 ``None`` 表示 YAML 未声明（返回全量上下文）。
+    """
+    try:
+        cfg = OmegaConf.load(yaml_path)
+    except Exception as exc:  # noqa: BLE001 - 统一收敛为 ConfigError
+        raise ConfigError(f"无法加载 YAML 文件 '{yaml_path}': {exc}") from exc
+
+    if not OmegaConf.is_dict(cfg):
+        raise ConfigError(f"YAML 顶层必须是映射，实际为 {type(cfg).__name__}")
+
+    try:
+        raw = OmegaConf.to_container(cfg, resolve=True)
+    except Exception as exc:  # noqa: BLE001 - 未解析插值等
+        raise ConfigError(f"解析 YAML 配置失败（可能存在未解析插值）: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ConfigError("YAML 顶层必须是映射")
+
+    raw_nodes = raw.get("nodes")
+    if not isinstance(raw_nodes, dict) or not raw_nodes:
+        raise ConfigError("YAML 顶层缺少非空的 'nodes' 映射")
+
+    nodes = {name: _build_node(str(name), node_cfg) for name, node_cfg in raw_nodes.items()}
+    outputs = _parse_outputs(raw.get("outputs"))
+    return nodes, outputs
+
+
+def _parse_outputs(raw_outputs: Any) -> list[str] | None:
+    if raw_outputs is None:
+        return None
+    if not isinstance(raw_outputs, list) or not all(isinstance(item, str) for item in raw_outputs):
+        raise ConfigError("顶层 'outputs' 必须是节点名（字符串）列表")
+    return list(raw_outputs)
+
+
+def _build_node(name: str, raw: Any) -> Node:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"节点 '{name}' 的配置必须是映射")
+
+    if "_target_" not in raw:
+        raise ConfigError(f"节点 '{name}' 缺少必填字段 '_target_'")
+    target = raw["_target_"]
+    if not isinstance(target, str) or not target:
+        raise ConfigError(f"节点 '{name}' 的 '_target_' 必须是非空字符串")
+
+    inputs = _parse_inputs(name, raw.get("inputs"))
+    static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
+
+    raw_callable = _resolve_callable(name, target)
+    _validate_signature(name, raw_callable, inputs, static_kwargs)
+
+    # 静态参数由 partial 绑定；``_partial_`` 放在最后，保证用户的写法不会覆盖库的注入
+    node_cfg = {**static_kwargs, "_target_": target, "_partial_": True}
+    try:
+        bound = instantiate(node_cfg)
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(f"节点 '{name}' 实例化失败: {exc}") from exc
+
+    return Node(name=name, fn=bound, inputs=inputs, static_kwargs=static_kwargs)
+
+
+def _parse_inputs(name: str, raw_inputs: Any) -> dict[str, str]:
+    if raw_inputs is None:
+        return {}
+    if not isinstance(raw_inputs, dict):
+        raise ConfigError(f"节点 '{name}' 的 'inputs' 必须是 形参名 → 上游节点名 的映射")
+    for param, upstream in raw_inputs.items():
+        if not isinstance(param, str) or not isinstance(upstream, str):
+            raise ConfigError(
+                f"节点 '{name}' 的 'inputs' 必须是字符串到字符串的映射，"
+                f"实际出现 {param!r}: {upstream!r}"
+            )
+    return dict(raw_inputs)
+
+
+def _resolve_callable(name: str, target: str) -> Callable[..., Any]:
+    """仅用于签名校验：以 partial 方式拿到原始 callable，不执行任何节点逻辑。"""
+    try:
+        pointer = instantiate({"_target_": target, "_partial_": True})
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(f"节点 '{name}' 的 '_target_' 无法解析为 '{target}': {exc}") from exc
+    return pointer.func if isinstance(pointer, functools.partial) else pointer
+
+
+def _signature_or_none(obj: Any) -> inspect.Signature | None:
+    try:
+        return inspect.signature(obj)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_signature(
+    name: str,
+    fn: Callable[..., Any],
+    inputs: dict[str, str],
+    static_kwargs: dict[str, Any],
+) -> None:
+    """构建期签名校验；签名不可读时跳过放行。
+
+    函数节点与类节点统一处理：类节点的调用即构造，``inspect.signature(cls)``
+    给出的正是 ``__init__`` 可接受的参数，静态参数与 inputs 都进入该签名。
+    """
+    sig = _signature_or_none(fn)
+    if sig is None:
+        return
+    _check_bindings(name, sig, set(static_kwargs) | set(inputs), "参数")
+
+
+def _check_bindings(
+    name: str,
+    sig: inspect.Signature,
+    provided: Any,
+    label: str,
+) -> None:
+    """校验 ``provided`` 中的键能否全部作为关键字传入 ``sig``，以及必填参数是否覆盖。"""
+    params = sig.parameters
+    has_var_keyword = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    provided = list(provided)
+
+    if not has_var_keyword:
+        unknown = [
+            key
+            for key in provided
+            if key not in params or params[key].kind not in _KEYWORD_KINDS
+        ]
+        if unknown:
+            unknown_text = ", ".join(f"'{key}'" for key in unknown)
+            raise ConfigError(
+                f"节点 '{name}' 的 {label} 中包含签名不接受的参数: {unknown_text}"
+                f"（签名: {sig}）"
+            )
+
+    missing = [
+        pname
+        for pname, param in params.items()
+        if param.kind in _KEYWORD_KINDS
+        and param.default is inspect.Parameter.empty
+        and pname not in provided
+    ]
+    if missing:
+        missing_text = ", ".join(f"'{pname}'" for pname in missing)
+        raise ConfigError(
+            f"节点 '{name}' 缺少必填参数: {missing_text}（签名: {sig}）"
+        )

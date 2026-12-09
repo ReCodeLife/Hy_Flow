@@ -1,0 +1,139 @@
+"""dag-construction 层测试：建边、孤立顶点、构图校验、拓扑序。"""
+
+from __future__ import annotations
+
+import pytest
+
+from con_dag import ConfigError, GraphError, Workflow
+
+
+def test_multiple_dependencies_build_edges(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.identity
+    value: 2
+  c:
+    _target_: nodes_lib.sum2
+    inputs:
+      left: a
+      right: b
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.has_edge("a", "c")
+    assert wf.graph.has_edge("b", "c")
+
+
+def test_node_without_inputs_is_isolated(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.identity
+    value: 2
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.in_degree("a") == 0
+    assert wf.graph.in_degree("b") == 0
+    assert set(wf.graph.nodes) == {"a", "b"}
+
+
+def test_cycle_detected_with_nodes_listed(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    inputs:
+      value: b
+  b:
+    _target_: nodes_lib.identity
+    inputs:
+      value: a
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "a" in message
+    assert "b" in message
+
+
+def test_unknown_input_reference_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    inputs:
+      value: ghost
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "a" in message
+    assert "value" in message
+    assert "ghost" in message
+
+
+def test_static_input_name_conflict_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  b:
+    _target_: nodes_lib.identity
+    value: 1
+  a:
+    _target_: nodes_lib.identity
+    value: 2
+    inputs:
+      value: b
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    assert "value" in str(excinfo.value)
+
+
+def test_topological_order(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  c:
+    _target_: nodes_lib.identity
+    inputs:
+      value: b
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.add_const
+    k: 2
+    inputs:
+      value: a
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.topological_order == ["a", "b", "c"]

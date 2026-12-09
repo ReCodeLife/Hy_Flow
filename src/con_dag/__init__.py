@@ -1,0 +1,76 @@
+"""con_dag：轻量进程内 YAML 工作流库。
+
+用法::
+
+    import con_dag
+
+    result = con_dag.run("workflow.yaml")
+
+分层 API::
+
+    wf = con_dag.Workflow.load("workflow.yaml")   # 解析 / 实例化 / 构图校验
+    wf.graph                                      # networkx DiGraph
+    wf.topological_order                          # 节点名序列
+    result = wf.run()                             # 执行
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import networkx as nx
+
+from .config import Node, load_workflow
+from .engine import execute
+from .errors import ConfigError, ConDagError, GraphError, NodeExecutionError
+from .graph import build_graph, topological_order, validate_graph
+
+__all__ = [
+    "Workflow",
+    "run",
+    "Node",
+    "ConDagError",
+    "ConfigError",
+    "GraphError",
+    "NodeExecutionError",
+]
+
+
+class Workflow:
+    """已完成构建的工作流。
+
+    ``Workflow.load()`` 完成 YAML 解析 → 节点实例化 → 构图 → 构图校验，
+    不执行任何节点逻辑；``Workflow.run()`` 才按拓扑序执行。
+    """
+
+    def __init__(
+        self,
+        nodes: dict[str, Node],
+        graph: nx.DiGraph,
+        outputs: list[str] | None = None,
+    ) -> None:
+        self.nodes = nodes
+        self.graph = graph
+        self.outputs = outputs
+
+    @classmethod
+    def load(cls, yaml_path: str | Path) -> "Workflow":
+        """加载 YAML 并完成构建与校验。"""
+        nodes, outputs = load_workflow(str(yaml_path))
+        graph = build_graph(nodes)
+        validate_graph(graph, nodes, outputs)
+        return cls(nodes, graph, outputs)
+
+    @property
+    def topological_order(self) -> list[str]:
+        """满足依赖约束的节点名序列。"""
+        return topological_order(self.graph)
+
+    def run(self) -> dict:
+        """按拓扑序执行全部节点，返回结果上下文（或 outputs 声明的子集）。"""
+        return execute(self.nodes, self.graph, self.outputs)
+
+
+def run(yaml_path: str | Path) -> dict:
+    """便捷入口：``Workflow.load(yaml_path).run()``。"""
+    return Workflow.load(yaml_path).run()

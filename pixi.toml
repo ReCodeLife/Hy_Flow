@@ -1,0 +1,38 @@
+[workspace]
+authors = ["ReCodeLife <48639311+ReCodeLife@users.noreply.github.com>"]
+channels = ["conda-forge"]
+name = "con_dag"
+platforms = ["win-64", "linux-64"]
+version = "0.1.0"
+
+[pypi-options]
+index-url = "https://mirror.nju.edu.cn/pypi/web/simple"
+
+[tasks]
+test = "pytest"
+# 构建 sdist + wheel 到 dist/
+build = "python -m build --no-isolation"
+# 校验 dist/ 中的元数据
+check-dist = "twine check dist/*"
+# 先发到 TestPyPI 验证
+publish-test = "twine upload --repository testpypi dist/*"
+# 发布到 PyPI
+publish = "twine upload dist/*"
+
+[dependencies]
+python = "3.12.*"
+
+[pypi-dependencies]
+hydra-core = ">=1.3.8, <2"
+networkx = ">=3.7, <4"
+pytest = ">=8"
+con_dag = { path = ".", editable = true }
+
+[feature.build.pypi-dependencies]
+build = ">=1.2, <2"
+twine = ">=5, <7"
+setuptools = ">=77"
+
+[environments]
+default = { features = [], solve-group = "default" }
+build = { features = ["build"], solve-group = "default" }
