@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from .errors import ConfigError
+
+logger = logging.getLogger("con_dag")
 
 #: 节点配置中的保留键，其余键一律视为静态参数
 RESERVED_KEYS = frozenset({"_target_", "inputs", "_when_", "_stop_"})
@@ -47,11 +51,20 @@ class Node:
     stop_fn: Callable[..., Any] | None = None
 
 
-def load_workflow(yaml_path: str) -> tuple[dict[str, Node], list[str] | None]:
+def load_workflow(
+    yaml_path: str,
+    base_dir: str | Path | None = None,
+) -> tuple[dict[str, Node], list[str] | None]:
     """读取 YAML，解析全部节点，返回 ``(nodes, outputs)``。
 
     ``outputs`` 为 ``None`` 表示 YAML 未声明（返回全量上下文）。
+    ``base_dir`` 为构建期基准目录：显式提供时取 ``expanduser().resolve()``，
+    未提供时取调用时的 ``Path.cwd()``；仅注入给显式声明该形参的节点。
     """
+    effective_base_dir = (
+        Path(base_dir).expanduser().resolve() if base_dir is not None else Path.cwd()
+    )
+
     try:
         cfg = OmegaConf.load(yaml_path)
     except Exception as exc:  # noqa: BLE001 - 统一收敛为 ConfigError
@@ -72,7 +85,10 @@ def load_workflow(yaml_path: str) -> tuple[dict[str, Node], list[str] | None]:
     if not isinstance(raw_nodes, dict) or not raw_nodes:
         raise ConfigError("YAML 顶层缺少非空的 'nodes' 映射")
 
-    nodes = {name: _build_node(str(name), node_cfg) for name, node_cfg in raw_nodes.items()}
+    nodes = {
+        name: _build_node(str(name), node_cfg, effective_base_dir)
+        for name, node_cfg in raw_nodes.items()
+    }
     outputs = _parse_outputs(raw.get("outputs"))
     return nodes, outputs
 
@@ -85,7 +101,7 @@ def _parse_outputs(raw_outputs: Any) -> list[str] | None:
     return list(raw_outputs)
 
 
-def _build_node(name: str, raw: Any) -> Node:
+def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
     if not isinstance(raw, dict):
         raise ConfigError(f"节点 '{name}' 的配置必须是映射")
 
@@ -101,6 +117,7 @@ def _build_node(name: str, raw: Any) -> Node:
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
 
     raw_callable = _resolve_callable(name, target)
+    static_kwargs = _inject_base_dir(name, raw_callable, static_kwargs, base_dir)
     _validate_signature(name, raw_callable, inputs, static_kwargs)
 
     # 静态参数由 partial 绑定；``_partial_`` 放在最后，保证用户的写法不会覆盖库的注入
@@ -210,6 +227,34 @@ def _signature_or_none(obj: Any) -> inspect.Signature | None:
         return inspect.signature(obj)
     except (TypeError, ValueError):
         return None
+
+
+def _inject_base_dir(
+    name: str,
+    fn: Callable[..., Any],
+    static_kwargs: dict[str, Any],
+    base_dir: Path,
+) -> dict[str, Any]:
+    """把构建期基准目录注入显式声明 ``base_dir`` 形参的节点。
+
+    仅当签名可读、签名中存在名为 ``base_dir`` 且种类可关键字传入的形参、
+    且静态参数未显式提供该键时注入。``**kwargs`` 节点（如 ``pack``）不被注入，
+    避免把基准目录混入命名输入；签名不可读时跳过，由节点自行回退。
+    """
+    if "base_dir" in static_kwargs:
+        return static_kwargs
+
+    sig = _signature_or_none(fn)
+    if sig is None:
+        return static_kwargs
+
+    param = sig.parameters.get("base_dir")
+    if param is None or param.kind not in _KEYWORD_KINDS:
+        return static_kwargs
+
+    value = str(base_dir)
+    logger.debug("节点 '%s' 注入 base_dir=%s", name, value)
+    return {**static_kwargs, "base_dir": value}
 
 
 def _validate_signature(

@@ -65,9 +65,17 @@ class Workflow:
         self.outputs = outputs
 
     @classmethod
-    def load(cls, yaml_path: str | Path) -> "Workflow":
-        """加载 YAML 并完成构建与校验。"""
-        nodes, outputs = load_workflow(str(yaml_path))
+    def load(
+        cls,
+        yaml_path: str | Path,
+        base_dir: str | Path | None = None,
+    ) -> "Workflow":
+        """加载 YAML 并完成构建与校验。
+
+        ``base_dir`` 为可选基准目录：显式提供时解析为绝对路径，否则取
+        ``Path.cwd()``；仅注入给签名中显式声明 ``base_dir`` 的节点。
+        """
+        nodes, outputs = load_workflow(str(yaml_path), base_dir=base_dir)
         graph = build_graph(nodes)
         validate_graph(graph, nodes, outputs)
         return cls(nodes, graph, outputs)
@@ -82,6 +90,6 @@ class Workflow:
         return execute(self.nodes, self.graph, self.outputs)
 
 
-def run(yaml_path: str | Path) -> dict:
-    """便捷入口：``Workflow.load(yaml_path).run()``。"""
-    return Workflow.load(yaml_path).run()
+def run(yaml_path: str | Path, base_dir: str | Path | None = None) -> dict:
+    """便捷入口：``Workflow.load(yaml_path, base_dir=base_dir).run()``。"""
+    return Workflow.load(yaml_path, base_dir=base_dir).run()

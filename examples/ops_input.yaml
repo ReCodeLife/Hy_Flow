@@ -1,0 +1,8 @@
+project: demo
+users:
+  - name: alice
+    age: 30
+  - name: bob
+    age: 17
+  - name: carol
+    age: 22

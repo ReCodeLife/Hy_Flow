@@ -33,12 +33,13 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **Producer-side termination, two sources**: a node can return `_stop_: true` in its output envelope, or declare a `_stop_` condition function in YAML; either one terminates its `inputs` downstream while `_when_` references stay independent.
 - **Output envelope (`_res_` / `_stop_`)**: return `{"_res_": value, "_stop_": true}` to carry a scalar payload alongside a stop signal. Non-mapping outputs keep working unchanged.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
+- **Built-in glue operators**: `con_dag.ops` covers YAML/JSON/text IO, JSONPath queries, dict/list assembly, `argv` parsing, file output and debug echo.
 
 ## Requirements
 
 - Python 3.12
 - [pixi](https://pixi.sh) (recommended environment manager for this repo)
-- Runtime dependencies: `hydra-core >=1.3.8,<2`, `networkx >=3.7,<4`
+- Runtime dependencies: `hydra-core >=1.3.8,<2`, `jsonpath-ng >=1.6,<2`, `networkx >=3.7,<4`
 
 ## Installation
 
@@ -262,6 +263,42 @@ Evaluation order: the return-value signal is read first. If it is `true`, the no
 - Selection guidance: use the configuration function for pure, framework-agnostic predicates (`def is_empty(payload) -> bool`); return `_stop_` from the node when the decision needs state computed inside the node.
 - Trade-off: termination intentionally has **no escape hatch**. If you need fallback handling for an empty/falsy output, express it on the consumer side with `_when_` instead of declaring `_stop_`.
 
+## Built-in operators (`con_dag.ops`)
+
+`con_dag.ops` ships glue operators that can be referenced directly from YAML with `_target_: con_dag.ops.<name>`:
+
+| Operator | Purpose | Returns |
+|---|---|---|
+| `load_yaml(path, resolve=False, base_dir=None)` | Load YAML via OmegaConf. `resolve=False` keeps `${...}` as literals; `resolve=True` resolves interpolations. | envelope (mapping → `{"_res_": ...}`) |
+| `load_json(path, encoding="utf-8", base_dir=None)` | Load JSON with the standard library. | envelope |
+| `load_text(path, encoding="utf-8", base_dir=None)` | Load a text file. | bare string |
+| `jsonpath(data, expr, default=<unset>)` | JSONPath single-value query (0 or 1 match). | matched value (mapping wrapped in envelope) |
+| `jsonpath_all(data, expr)` | JSONPath multi-value query. | list of all matches |
+| `pack(**kwargs)` | Build a dict from named inputs. | `{"_res_": {...}}` |
+| `merge_dicts(**dicts)` | Shallow-merge mappings in `inputs` key order; later keys win. | `{"_res_": {...}}` |
+| `concat_lists(**lists)` | Concatenate sequences in `inputs` key order. | new list |
+| `cli_args(argv=None, typed=False, prefix=None)` | Parse `--` long options. | `{"_res_": {...}}` |
+| `save_yaml(data, path, base_dir=None)` | Write YAML as UTF-8. | resolved absolute path string |
+| `save_json(data, path, indent=2, base_dir=None)` | Write JSON with `ensure_ascii=False`. | resolved absolute path string |
+| `save_text(text, path, encoding="utf-8", base_dir=None)` | Write text as UTF-8. | resolved absolute path string |
+| `echo(value, label=None)` | Pass the value through and log one INFO line. | `value` |
+
+### Envelope rule
+
+Operators return `{"_res_": data}` whenever the data is a mapping; non-mapping results are returned as-is. The engine treats a bare mapping as the payload and strips `_stop_`, so a data dict that legitimately contains `_res_` / `_stop_` would otherwise be misinterpreted. Use `pack` / `merge_dicts` when you need a dict payload, and `jsonpath` on a selected mapping is wrapped for the same reason.
+
+### `base_dir` and relative paths
+
+`Workflow.load(path, base_dir=None)` and `con_dag.run(path, base_dir=None)` accept an optional base directory (`Path.cwd()` when omitted). It is captured at build time and injected **only** into nodes whose signature explicitly declares a `base_dir` parameter; `**kwargs` nodes such as `pack` are never injected. File operators resolve relative paths against `base_dir`, while absolute paths are only normalized with `resolve()`. `save_*` always returns the resolved absolute path string. `base_dir` is API-only: a top-level YAML `base_dir` field is ignored.
+
+### `cli_args` boundaries
+
+Only `--` long options are parsed (`--key=value`, `--key value`, bare `--flag` → `True`); positional arguments are ignored. With the default `typed=False`, every value stays a string — leading zeros and version numbers are preserved. Set `typed=True` to attempt JSON parsing (`1` → `int`, `true` → `bool`, `null` → `None`); parse failures keep the original string. `prefix` keeps only matching keys and strips the prefix. When the library is embedded in pytest/Jupyter or called by another program, `sys.argv` is not your command line; pass `argv=[...]` explicitly.
+
+### JSONPath syntax
+
+`jsonpath` / `jsonpath_all` accept full `jsonpath-ng` syntax, including dot and bracket access (`$['train.loss']`), `[*]`, recursive descent `..`, and filters such as `$.items[?(@.price > 10)].id`. Expressions are parsed at runtime. `jsonpath` raises `KeyError` on zero matches (unless `default` is provided) and `ValueError` on multiple matches (with a hint to use `jsonpath_all`); `jsonpath_all` always returns a list and `[]` when nothing matches.
+
 ## Node contract
 
 A node is any callable:
@@ -309,8 +346,8 @@ Validation failures raise `ConfigError` with the node name.
 
 | API | Description |
 |---|---|
-| `con_dag.run(yaml_path) -> dict` | Convenience wrapper for `Workflow.load(yaml_path).run()`. |
-| `Workflow.load(yaml_path) -> Workflow` | Parse, instantiate and validate; no node is executed. |
+| `con_dag.run(yaml_path, base_dir=None) -> dict` | Convenience wrapper for `Workflow.load(yaml_path, base_dir=base_dir).run()`. |
+| `Workflow.load(yaml_path, base_dir=None) -> Workflow` | Parse, instantiate and validate; no node is executed. |
 | `Workflow.run() -> dict` | Execute in topological order; return the full context or the declared `outputs` subset. |
 | `Workflow.graph` | Built `networkx.DiGraph`. |
 | `Workflow.nodes` | Mapping of node name → `Node`. |
@@ -361,6 +398,7 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 | `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
 | `graph.py` | DAG construction, static validation, topological order |
 | `engine.py` | Serial execution loop, `inputs` injection, conditional skip, producer-side termination, fail-fast |
+| `ops.py` | Built-in glue operators (`con_dag.ops`) |
 | `errors.py` | Exception types |
 
 The library deliberately avoids Hydra's global `compose`/`initialize` APIs: it uses `OmegaConf.load` and `hydra.utils.instantiate`, so it can be embedded in an application that already uses Hydra.

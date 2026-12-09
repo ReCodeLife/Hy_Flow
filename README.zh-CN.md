@@ -33,12 +33,13 @@ result = con_dag.run("workflow.yaml")
 - **`_stop_` 生产者侧断路，双源并存**：节点可在返回值中携带 `_stop_: true`，也可在 YAML 中声明 `_stop_` 条件函数；任一成立即终止其 `inputs` 下游，而 `_when_` 引用不受影响。
 - **输出信封（`_res_` / `_stop_`）**：返回 `{"_res_": 值, "_stop_": true}` 即可让标量结果与停止信号并存；非映射输出保持原有行为不变。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
+- **内置胶水算子**：`con_dag.ops` 覆盖 YAML/JSON/文本读写、JSONPath 查询、dict/list 组装、`argv` 解析、文件落盘与调试打点。
 
 ## 环境要求
 
 - Python 3.12
 - [pixi](https://pixi.sh)（本仓库推荐的环境管理工具）
-- 运行时依赖：`hydra-core >=1.3.8,<2`、`networkx >=3.7,<4`
+- 运行时依赖：`hydra-core >=1.3.8,<2`、`jsonpath-ng >=1.6,<2`、`networkx >=3.7,<4`
 
 ## 安装
 
@@ -262,6 +263,42 @@ def fetch():
 - 选择指引：纯函数、不感知框架协议的判定写在配置级条件函数里（`def is_empty(payload) -> bool`）；需要节点内部计算出的状态时，直接在返回值中携带 `_stop_`。
 - 取舍：断路**刻意没有逃生门**。若需要对空/falsy 输出做兜底处理，请在消费者侧用 `_when_` 表达，而不要声明 `_stop_`。
 
+## 内置算子（`con_dag.ops`）
+
+`con_dag.ops` 提供可在 YAML 中以 `_target_: con_dag.ops.<name>` 直接引用的胶水算子：
+
+| 算子 | 作用 | 返回值 |
+|---|---|---|
+| `load_yaml(path, resolve=False, base_dir=None)` | 通过 OmegaConf 读取 YAML；`resolve=False` 保留 `${...}` 字面量，`resolve=True` 解析插值。 | 信封（映射套 `{"_res_": ...}`） |
+| `load_json(path, encoding="utf-8", base_dir=None)` | 用标准库读取 JSON。 | 信封 |
+| `load_text(path, encoding="utf-8", base_dir=None)` | 读取文本文件。 | 裸字符串 |
+| `jsonpath(data, expr, default=<未提供>)` | JSONPath 单值查询（0 或 1 个匹配）。 | 匹配值（映射套信封） |
+| `jsonpath_all(data, expr)` | JSONPath 多值查询。 | 全部匹配值列表 |
+| `pack(**kwargs)` | 把命名输入打包为 dict。 | `{"_res_": {...}}` |
+| `merge_dicts(**dicts)` | 按 `inputs` 键顺序浅合并映射，后者覆盖同名键。 | `{"_res_": {...}}` |
+| `concat_lists(**lists)` | 按 `inputs` 键顺序拼接序列。 | 新 list |
+| `cli_args(argv=None, typed=False, prefix=None)` | 解析 `--` 长选项。 | `{"_res_": {...}}` |
+| `save_yaml(data, path, base_dir=None)` | 以 UTF-8 写入 YAML。 | 解析后的绝对路径字符串 |
+| `save_json(data, path, indent=2, base_dir=None)` | 以 `ensure_ascii=False` 写入 JSON。 | 解析后的绝对路径字符串 |
+| `save_text(text, path, encoding="utf-8", base_dir=None)` | 以 UTF-8 写入文本。 | 解析后的绝对路径字符串 |
+| `echo(value, label=None)` | 原值透传并记一条 INFO 日志。 | `value` |
+
+### 返回信封规则
+
+算子返回值为映射时一律返回 `{"_res_": 数据}`，非映射结果原值直出。引擎会把裸映射当作载荷并剥离 `_stop_`，因此数据 dict 中合法出现的 `_res_` / `_stop_` 会被误判；`pack` / `merge_dicts` 用于构造 dict 载荷，`jsonpath` 选中映射时也按同一规则套信封。
+
+### `base_dir` 与相对路径
+
+`Workflow.load(path, base_dir=None)` 与 `con_dag.run(path, base_dir=None)` 接受可选基准目录（省略时取 `Path.cwd()`）。基准目录在构建期被确定，并且**仅**注入给签名中显式声明 `base_dir` 形参的节点；`pack` 等 `**kwargs` 节点不会被注入。文件类算子的相对路径以 `base_dir` 解析，绝对路径仅做 `resolve()` 规范化；`save_*` 始终返回解析后的绝对路径字符串。`base_dir` 只能来自 API：YAML 顶层的 `base_dir` 字段会被忽略。
+
+### `cli_args` 边界
+
+只解析 `--` 长选项（`--key=value`、`--key value`、裸 `--flag` → `True`），位置参数一律忽略。默认 `typed=False` 时所有值保持字符串——前导零与版本号不被改写；`typed=True` 时才尝试 JSON 解析（`1` → `int`、`true` → `bool`、`null` → `None`），解析失败保留原字符串。`prefix` 只保留带该前缀的键并剥离前缀。库被嵌入 pytest/Jupyter 或被其他程序调用时，`sys.argv` 不是用户命令行，应显式传入 `argv=[...]`。
+
+### JSONPath 语法
+
+`jsonpath` / `jsonpath_all` 采用完整 `jsonpath-ng` 语法，含点/括号访问（`$['train.loss']`）、`[*]`、递归下降 `..` 与过滤器（如 `$.items[?(@.price > 10)].id`）。表达式在运行期解析：`jsonpath` 零匹配抛 `KeyError`（除非提供 `default`）、多匹配抛 `ValueError` 并提示改用 `jsonpath_all`；`jsonpath_all` 始终返回列表，零匹配为 `[]`。
+
 ## 节点契约
 
 节点可以是任意 callable：
@@ -309,8 +346,8 @@ nodes:
 
 | API | 说明 |
 |---|---|
-| `con_dag.run(yaml_path) -> dict` | `Workflow.load(yaml_path).run()` 的便捷封装。 |
-| `Workflow.load(yaml_path) -> Workflow` | 解析、实例化并校验，不执行任何节点。 |
+| `con_dag.run(yaml_path, base_dir=None) -> dict` | `Workflow.load(yaml_path, base_dir=base_dir).run()` 的便捷封装。 |
+| `Workflow.load(yaml_path, base_dir=None) -> Workflow` | 解析、实例化并校验，不执行任何节点。 |
 | `Workflow.run() -> dict` | 按拓扑序执行，返回全量上下文或 `outputs` 声明的子集。 |
 | `Workflow.graph` | 构建完成的 `networkx.DiGraph`。 |
 | `Workflow.nodes` | 节点名 → `Node` 的映射。 |
@@ -361,6 +398,7 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 | `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
 | `engine.py` | 串行执行循环、`inputs` 注入、条件跳过、生产者侧断路、fail-fast |
+| `ops.py` | 内置胶水算子（`con_dag.ops`） |
 | `errors.py` | 异常类型 |
 
 库刻意不使用 Hydra 的全局 `compose`/`initialize` API，而是采用 `OmegaConf.load` + `hydra.utils.instantiate`，因此可以嵌入到已经使用 Hydra 的应用中而不产生全局状态冲突。

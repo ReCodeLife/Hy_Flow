@@ -1,0 +1,45 @@
+# load_yaml → jsonpath / jsonpath_all → concat_lists → pack → merge_dicts → save_json
+nodes:
+  config:
+    _target_: con_dag.ops.load_yaml
+    path: examples/ops_input.yaml
+  project:
+    _target_: con_dag.ops.jsonpath
+    expr: "$.project"
+    inputs:
+      data: config
+  all_names:
+    _target_: con_dag.ops.jsonpath_all
+    expr: "$.users[*].name"
+    inputs:
+      data: config
+  adults:
+    _target_: con_dag.ops.jsonpath_all
+    expr: "$.users[?(@.age > 18)].name"
+    inputs:
+      data: config
+  names_twice:
+    _target_: con_dag.ops.concat_lists
+    inputs:
+      first: all_names
+      second: adults
+  meta:
+    _target_: con_dag.ops.pack
+    source: examples/ops_input.yaml
+  report:
+    _target_: con_dag.ops.pack
+    inputs:
+      project: project
+      names: names_twice
+  merged:
+    _target_: con_dag.ops.merge_dicts
+    inputs:
+      base: report
+      extra: meta
+  saved:
+    _target_: con_dag.ops.save_json
+    inputs:
+      data: merged
+    path: examples/ops_output.json
+
+outputs: [saved]

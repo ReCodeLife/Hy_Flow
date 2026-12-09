@@ -91,3 +91,32 @@ pixi run python -c "import con_dag; print(con_dag.run('examples/stop_from_output
 
 输出信封规则：`_res_` 是载荷槽（节点值取其值）；`_stop_` 是布尔停止信号（必须 `bool`）。
 两者只在顶层识别、不进入上下文/下游参数/`_when_`/`run()` 返回值；非映射输出按原值自动承载。
+
+## 内置算子示例（`con_dag.ops`）
+
+`ops_pipeline.yaml` 只使用内置算子：`load_yaml` 读取 `ops_input.yaml`，`jsonpath` / `jsonpath_all`
+查询项目名与用户列表（含过滤器），`concat_lists` 拼接列表，`pack` 组装 dict，`merge_dicts`
+合并两份 dict，最后由 `save_json` 落盘：
+
+```powershell
+pixi run python -c "import con_dag; print(con_dag.run('examples/ops_pipeline.yaml'))"
+# {'saved': '.../examples/ops_output.json'}
+```
+
+生成的 `examples/ops_output.json`：
+
+```json
+{
+  "project": "demo",
+  "names": ["alice", "bob", "carol", "alice", "carol"],
+  "source": "examples/ops_input.yaml"
+}
+```
+
+要点：
+
+- `inputs` 的键顺序决定 `merge_dicts` 的覆盖顺序与 `concat_lists` 的拼接顺序；
+- `jsonpath` 要求 0 或 1 个匹配，多匹配请用 `jsonpath_all`；
+- 文件路径的相对基准由 `Workflow.load(..., base_dir=...)` / `con_dag.run(..., base_dir=...)` 决定，
+  默认是执行时的当前工作目录；
+- 算子返回映射时统一使用 `{"_res_": ...}` 信封，非映射结果直出。

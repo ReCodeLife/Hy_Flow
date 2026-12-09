@@ -47,6 +47,11 @@ def collect(**kwargs) -> dict[str, Any]:
     return kwargs
 
 
+def report_base_dir(base_dir=None):
+    """显式声明 ``base_dir``，用于验证构建期基准目录注入。"""
+    return base_dir
+
+
 def tracked(value):
     CALLS.append("tracked")
     return value
