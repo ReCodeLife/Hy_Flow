@@ -13,6 +13,9 @@ EXEC_ORDER: list[str] = []
 #: ``fail`` 的调用记录，用于验证无重试
 FAIL_CALLS: list[str] = []
 
+#: ``tracked_stop`` 的调用记录，用于验证构建阶段不执行 stop 条件
+STOP_CALLS: list[str] = []
+
 
 def identity(value):
     return value
@@ -98,6 +101,31 @@ class Box:
 
 def unwrap(box):
     return box.value
+
+
+def tracked_stop(value):
+    STOP_CALLS.append("stop")
+    return False
+
+
+def is_falsy(value):
+    return not value
+
+
+def below(value, threshold=0):
+    return value < threshold
+
+
+def no_arg_condition():
+    return True
+
+
+def stop_raises(value):
+    raise ValueError("stop boom")
+
+
+def stop_unboolable(value):
+    return make_unboolable()
 
 
 UNREADABLE = UnreadableSignature()

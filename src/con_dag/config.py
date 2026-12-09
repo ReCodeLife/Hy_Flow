@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 from .errors import ConfigError
 
 #: 节点配置中的保留键，其余键一律视为静态参数
-RESERVED_KEYS = frozenset({"_target_", "inputs", "when"})
+RESERVED_KEYS = frozenset({"_target_", "inputs", "_when_", "_stop_"})
 
 #: 可作为关键字传入的形参种类
 _KEYWORD_KINDS = (
@@ -35,7 +35,8 @@ class Node:
     - ``fn``：绑定了静态参数的 callable（``functools.partial``），构建期未执行
     - ``inputs``：形参名 → 上游节点名
     - ``static_kwargs``：节点配置中除保留键外的所有键
-    - ``when``：可选的运行期条件引用（上游节点名）
+    - ``when``：可选的运行期条件引用（YAML 键 ``_when_``，值为上游节点名）
+    - ``stop_fn``：可选的生产者侧断路条件（YAML 键 ``_stop_``），以节点输出为唯一位置实参
     """
 
     name: str
@@ -43,6 +44,7 @@ class Node:
     inputs: dict[str, str] = field(default_factory=dict)
     static_kwargs: dict[str, Any] = field(default_factory=dict)
     when: str | None = None
+    stop_fn: Callable[..., Any] | None = None
 
 
 def load_workflow(yaml_path: str) -> tuple[dict[str, Node], list[str] | None]:
@@ -94,7 +96,8 @@ def _build_node(name: str, raw: Any) -> Node:
         raise ConfigError(f"节点 '{name}' 的 '_target_' 必须是非空字符串")
 
     inputs = _parse_inputs(name, raw.get("inputs"))
-    when = _parse_when(name, raw.get("when"))
+    when = _parse_when(name, raw.get("_when_"))
+    stop_fn = _parse_stop(name, raw.get("_stop_"))
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
 
     raw_callable = _resolve_callable(name, target)
@@ -107,7 +110,14 @@ def _build_node(name: str, raw: Any) -> Node:
     except Exception as exc:  # noqa: BLE001
         raise ConfigError(f"节点 '{name}' 实例化失败: {exc}") from exc
 
-    return Node(name=name, fn=bound, inputs=inputs, static_kwargs=static_kwargs, when=when)
+    return Node(
+        name=name,
+        fn=bound,
+        inputs=inputs,
+        static_kwargs=static_kwargs,
+        when=when,
+        stop_fn=stop_fn,
+    )
 
 
 def _parse_when(name: str, raw_when: Any) -> str | None:
@@ -115,10 +125,61 @@ def _parse_when(name: str, raw_when: Any) -> str | None:
         return None
     if not isinstance(raw_when, str) or not raw_when:
         raise ConfigError(
-            f"节点 '{name}' 的 'when' 必须是非空字符串（上游节点名），"
+            f"节点 '{name}' 的 '_when_' 必须是非空字符串（上游节点名），"
             f"实际为 {raw_when!r}"
         )
     return raw_when
+
+
+def _parse_stop(name: str, raw_stop: Any) -> Callable[..., Any] | None:
+    """解析 ``_stop_`` 为绑定了静态参数的 partial 条件 callable（构建期不执行）。
+
+    合法形式：① 非空字符串（条件函数路径）；② 含 ``_target_`` 的映射（可附带静态参数）。
+    """
+    if raw_stop is None:
+        return None
+
+    if isinstance(raw_stop, str):
+        target: Any = raw_stop
+        static_kwargs: dict[str, Any] = {}
+    elif isinstance(raw_stop, dict):
+        target = raw_stop.get("_target_")
+        static_kwargs = {key: value for key, value in raw_stop.items() if key != "_target_"}
+    else:
+        target = None
+        static_kwargs = {}
+
+    if not isinstance(target, str) or not target:
+        raise ConfigError(
+            f"节点 '{name}' 的 '_stop_' 必须是非空字符串（条件函数路径）"
+            f"或含 '_target_' 的映射，实际为 {raw_stop!r}"
+        )
+
+    try:
+        stop_fn = instantiate({**static_kwargs, "_target_": target, "_partial_": True})
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(f"节点 '{name}' 的 '_stop_' 无法解析为 '{target}': {exc}") from exc
+
+    _validate_stop_signature(name, stop_fn, target)
+    return stop_fn
+
+
+def _validate_stop_signature(
+    name: str,
+    stop_fn: Callable[..., Any],
+    target: str,
+) -> None:
+    """校验 stop 条件函数能否以节点输出作为唯一位置实参完成调用；签名不可读时跳过。"""
+    sig = _signature_or_none(stop_fn)
+    if sig is None:
+        return
+    try:
+        sig.bind(object())
+    except TypeError as exc:
+        raise ConfigError(
+            f"节点 '{name}' 的 '_stop_' 条件函数 '{target}' 无法以节点输出"
+            f"作为第一个位置实参调用（签名: {sig}）: {exc}"
+        ) from exc
 
 
 def _parse_inputs(name: str, raw_inputs: Any) -> dict[str, str]:

@@ -19,5 +19,5 @@ def save_text(text: str, path: str) -> str:
 
 
 def is_short(text: str, limit: int = 5) -> bool:
-    """条件节点：输出 truthy/falsy，供 ``when`` 求值。"""
+    """条件节点：输出 truthy/falsy，供 ``_when_`` 求值。"""
     return len(text) < limit

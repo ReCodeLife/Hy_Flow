@@ -26,10 +26,11 @@ result = con_dag.run("workflow.yaml")
 - **分层 API**：`Workflow.load(path)` 完成构建并暴露 `.graph`、`.nodes`、`.topological_order`；`Workflow.run()` 执行。
 - **自动注入 `_partial_`**：用户永远不需要书写 Hydra 内部键；静态参数在构建期绑定到 callable，绝不提前执行。
 - **命名依赖映射**：`inputs: {形参名: 上游节点名}`，语义显式，上游签名重排不影响下游。
-- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的 `inputs` / `when` 节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
+- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的 `inputs` / `_when_` 节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
 - **确定性执行**：按拓扑序串行执行，每个节点至多执行一次。
 - **fail-fast**：任一节点抛异常立即终止（无重试、无部分结果），异常携带出错节点名。
-- **`when` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `inputs` 级联到所有下游。
+- **`_when_` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `inputs` 级联到所有下游。
+- **`_stop_` 生产者侧断路**：节点可声明自己的输出是这条路的终点；其 `inputs` 下游被级联跳过，而 `_when_` 引用不受影响。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
 
 ## 环境要求
@@ -136,7 +137,8 @@ print(wf.run())
 |---|---|---|
 | `_target_` | 是 | 指向可导入 Python callable（函数或类）的点分路径。 |
 | `inputs` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
-| `when` | 否 | 上游节点名，作为运行期条件。仅当该节点输出为 truthy 时执行当前节点，见[条件跳过](#条件跳过-when)。 |
+| `_when_` | 否 | 上游节点名，作为运行期条件。仅当该节点输出为 truthy 时执行当前节点，见[条件跳过](#条件跳过-_when_)。 |
+| `_stop_` | 否 | 生产者侧断路条件：条件函数路径（字符串）或含 `_target_` 与静态参数的映射。以本节点输出为唯一位置实参调用；truthy 时终止其 `inputs` 下游，见[生产者侧断路](#生产者侧断路-_stop_)。 |
 | *其余字段* | 否 | 全部作为静态参数，在构建期绑定到 callable。 |
 
 ```yaml
@@ -151,13 +153,14 @@ nodes:
 ### 依赖语义
 
 - 一条 `形参: 上游节点` 记录生成一条有向边 `上游 → 当前节点`。
-- 一条 `when: 上游节点` 引用同样生成有向边 `上游 → 当前节点`（与 `inputs` 引用同一节点时边自动去重）。
+- 一条 `_when_: 上游节点` 引用同样生成有向边 `上游 → 当前节点`（与 `inputs` 引用同一节点时边自动去重）。
+- `_stop_` 声明**不生成任何图边**：它是生产者侧控制流声明，不是依赖。
 - `inputs` 是节点间**唯一**的运行时数据传递方式。
 - OmegaConf 插值（`${...}`）可用于同文件静态配置复用，但运行时值必须通过 `inputs` 流动。
 
-### 条件跳过（`when`）
+### 条件跳过（`_when_`）
 
-任意节点都可声明 `when: 上游节点`。执行到达该节点时，会对被引用节点的输出做 `bool(value)` 求值：
+任意节点都可声明 `_when_: 上游节点`。执行到达该节点时，会对被引用节点的输出做 `bool(value)` 求值：
 
 | 被引用节点状态 | 结果 |
 |---|---|
@@ -173,7 +176,7 @@ nodes:
     _target_: nodes.is_ready
   train:
     _target_: nodes.train
-    when: check          # 仅当 check 返回 truthy 时执行
+    _when_: check          # 仅当 check 返回 truthy 时执行
   report:
     _target_: nodes.report
     inputs:
@@ -184,8 +187,37 @@ nodes:
 
 - 条件逻辑留在 Python：写一个返回 truthy/falsy 的 callable 即可，库不提供表达式 DSL。
 - 精确语义是 `bool(value)`。若 `None` / `0` / `""` 等存在歧义，请在条件节点里返回显式 `bool`。若 `bool(value)` 抛异常（如 numpy 数组），会抛 `WhenEvaluationError` 并终止执行。
-- `when` 引用参与环检测，且必须指向已定义节点；两者均在构建期校验。
+- `_when_` 引用参与环检测，且必须指向已定义节点；两者均在构建期校验。
 - 日志：库只在名为 `con_dag` 的 logger 上 emit，绝不配置 handler 或级别。每个被跳过的节点记一条 `DEBUG`；当声明的 `outputs` 引用了被跳过的节点时，以单条 `WARNING` 列出缺失项，`run()` 仍返回其余键。
+
+### 生产者侧断路（`_stop_`）
+
+`_when_` 是消费者侧门控：下游节点询问上游输出是否允许自己运行。`_stop_` 是对偶的生产者侧声明：节点宣布自己的输出是这条路的终点。
+
+```yaml
+nodes:
+  fetch:
+    _target_: nodes.fetch
+    _stop_: nodes.is_empty        # 字符串形式：无静态参数
+  fetch_below:
+    _target_: nodes.fetch
+    _stop_:                      # 映射形式：绑定静态参数
+      _target_: nodes.below
+      threshold: 3
+```
+
+| 条件结果 | 行为 |
+|---|---|
+| truthy | 该节点**已终止**：它确实执行过、输出保留在上下文；所有经 `inputs` 连接的下游节点级联跳过，无逃生门 |
+| falsy | 该节点行为与未声明 `_stop_` 完全一致 |
+
+- 条件函数以**本节点自己的输出作为唯一位置实参**，在节点执行成功后求值。
+- 契约：`def condition(output) -> bool`。映射形式下可附带静态参数；它们在构建期以 partial 绑定，`Workflow.load()` 期间绝不执行。
+- `_stop_` 是保留键：不进入静态参数，不传给节点 callable。
+- `_stop_` 不产生图边，不参与环检测与引用校验。
+- `_when_` 边正交：被终止节点的输出仍在上下文，任何经 `_when_` 引用它的节点照常对 `bool(output)` 求值。
+- 运行期失败（条件函数抛异常，或其结果无法 `bool()`）会抛 `StopEvaluationError` 并终止执行。
+- 取舍：断路**刻意没有逃生门**。若需要对空/falsy 输出做兜底处理，请在消费者侧用 `_when_` 表达，而不要声明 `_stop_`。
 
 ## 节点契约
 
@@ -245,18 +277,20 @@ nodes:
 
 | 异常 | 触发场景 |
 |---|---|
-| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、非法 `when` 值、静态参数与 `inputs` 同名冲突。 |
-| `GraphError` | `inputs` / `when` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
+| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、非法 `_when_` / `_stop_` 声明、静态参数与 `inputs` 同名冲突。 |
+| `GraphError` | `inputs` / `_when_` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
 | `NodeExecutionError` | 执行期；携带 `node_name` 与原始异常（`__cause__`）。 |
-| `WhenEvaluationError` | `when` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
+| `WhenEvaluationError` | `_when_` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
+| `StopEvaluationError` | `_stop_` 条件抛异常，或其结果无法 `bool()`；携带 `node_name` 与原始异常（`__cause__`）。 |
 
 所有异常均继承自 `ConDagError`。
 
 ## 执行语义
 
 - 节点按拓扑序串行执行。
-- 未声明 `when` 的节点执行一次；声明 `when` 的节点仅在条件为真时执行，每个节点至多执行一次。
+- 未声明 `_when_` 的节点执行一次；声明 `_when_` 的节点仅在条件为真时执行，每个节点至多执行一次。
 - 被跳过的节点不调用、不写入上下文，并沿 `inputs` 级联跳过；跳过不是失败，不触发 fail-fast。
+- `_stop_` 条件成立的节点为**已终止**：执行过、输出保留在上下文，但其 `inputs` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
 - 第一个执行异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
 - `run()` 返回 `{节点名: 结果}` 映射（被跳过的节点不在其中），或 YAML 中声明的 `outputs` 子集。
 
@@ -281,7 +315,7 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
-| `engine.py` | 串行执行循环、`inputs` 注入、条件跳过、fail-fast |
+| `engine.py` | 串行执行循环、`inputs` 注入、条件跳过、生产者侧断路、fail-fast |
 | `errors.py` | 异常类型 |
 
 库刻意不使用 Hydra 的全局 `compose`/`initialize` API，而是采用 `OmegaConf.load` + `hydra.utils.instantiate`，因此可以嵌入到已经使用 Hydra 的应用中而不产生全局状态冲突。

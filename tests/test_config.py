@@ -286,7 +286,7 @@ nodes:
   train:
     _target_: nodes_lib.identity
     value: 1
-    when: check
+    _when_: check
 """
     )
 
@@ -295,9 +295,9 @@ nodes:
 
     assert node.when == "check"
     assert node.static_kwargs == {"value": 1}
-    assert "when" not in node.static_kwargs
+    assert "_when_" not in node.static_kwargs
     assert isinstance(node.fn, functools.partial)
-    assert "when" not in node.fn.keywords
+    assert "_when_" not in node.fn.keywords
 
 
 def test_when_non_string_raises(write_yaml):
@@ -307,7 +307,7 @@ nodes:
   train:
     _target_: nodes_lib.identity
     value: 1
-    when: 3
+    _when_: 3
 """
     )
 
@@ -316,7 +316,7 @@ nodes:
 
     message = str(excinfo.value)
     assert "train" in message
-    assert "when" in message
+    assert "_when_" in message
 
 
 def test_when_empty_string_raises(write_yaml):
@@ -326,7 +326,7 @@ nodes:
   train:
     _target_: nodes_lib.identity
     value: 1
-    when: ""
+    _when_: ""
 """
     )
 
@@ -334,3 +334,137 @@ nodes:
         Workflow.load(path)
 
     assert "train" in str(excinfo.value)
+
+
+def test_legacy_when_key_is_treated_as_static_param(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  check:
+    _target_: nodes_lib.identity
+    value: true
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    when: check
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    assert "when" in str(excinfo.value)
+
+
+def test_stop_string_form_parsed_and_not_called(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.tracked_stop
+"""
+    )
+
+    wf = Workflow.load(path)
+    node = wf.nodes["fetch"]
+
+    assert isinstance(node.stop_fn, functools.partial)
+    assert nodes_lib.STOP_CALLS == []
+    assert node.static_kwargs == {"value": 1}
+    assert "_stop_" not in node.static_kwargs
+    assert "_stop_" not in node.fn.keywords
+
+
+def test_stop_mapping_form_binds_static_kwargs(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_:
+      _target_: nodes_lib.below
+      threshold: 3
+"""
+    )
+
+    node = Workflow.load(path).nodes["fetch"]
+
+    assert isinstance(node.stop_fn, functools.partial)
+    assert node.stop_fn.keywords == {"threshold": 3}
+
+
+@pytest.mark.parametrize("snippet", ["_stop_: 3", "_stop_: {}"])
+def test_stop_invalid_form_raises(write_yaml, snippet):
+    path = write_yaml(
+        f"""
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    {snippet}
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "fetch" in message
+    assert "_stop_" in message
+
+
+def test_stop_unresolvable_target_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.does_not_exist
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "fetch" in message
+    assert "_stop_" in message
+
+
+def test_stop_signature_rejects_no_arg_condition(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.no_arg_condition
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "fetch" in message
+    assert "_stop_" in message
+
+
+def test_stop_unreadable_signature_skips_validation(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.UNREADABLE
+"""
+    )
+
+    node = Workflow.load(path).nodes["fetch"]
+
+    assert node.stop_fn is not None

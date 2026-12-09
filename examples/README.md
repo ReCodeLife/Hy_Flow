@@ -28,7 +28,7 @@ print(wf.run())                                       # 执行
 ## 配置约定
 
 - **节点 = callable**：`_target_` 指向可导入的 Python callable（函数，或类——类节点在调用时构造）。
-- **保留键**：`_target_` 与 `inputs`；其余键全部作为静态参数传给节点。
+- **保留键**：`_target_`、`inputs`、`_when_`、`_stop_`；其余键全部作为静态参数传给节点。
 - **inputs 命名映射**：`inputs: {形参名: 上游节点名}`，是节点间唯一的数据传递方式。
   例如 `text: load` 表示把 `load` 节点的输出作为 `text` 实参传入。
 - **outputs**：YAML 顶层可选的节点名列表。声明后 `run()` 只返回该子集；不声明则返回全部节点结果。
@@ -45,7 +45,7 @@ print(wf.run())                                       # 执行
 
 ## 条件跳过示例
 
-`conditional.yaml` 演示 `when`：`check` 返回 False，`save` 被跳过（不写文件），并触发 `con_dag` logger 的 WARNING。
+`conditional.yaml` 演示 `_when_`：`check` 返回 False，`save` 被跳过（不写文件），并触发 `con_dag` logger 的 WARNING。
 
 ```powershell
 pixi run python -c "import con_dag; print(con_dag.run('examples/conditional.yaml'))"
@@ -57,5 +57,20 @@ pixi run python -c "import con_dag; print(con_dag.run('examples/conditional.yaml
 
 ```powershell
 pixi run python -c "import logging, con_dag; logging.basicConfig(level=logging.DEBUG); print(con_dag.run('examples/conditional.yaml'))"
-# DEBUG:con_dag:节点 'save' 的 when 条件为假（引用节点 'check'），跳过
+# DEBUG:con_dag:节点 'save' 的 _when_ 条件为假（引用节点 'check'），跳过
 ```
+
+## 生产者侧断路示例
+
+`stop.yaml` 演示 `_stop_`：`transform` 声明条件（`is_short` 限长 100，对当前输入恒成立），
+`transform` 照常执行、输出留在上下文，但其 `inputs` 下游 `save` 被级联跳过（不写文件）。
+同时 `audit` 经 `_when_` 引用 `transform`（不依赖 `inputs`），照常执行——体现 `_stop_` 只剪 `inputs` 边的正交性。
+
+```powershell
+pixi run python -c "import con_dag; print(con_dag.run('examples/stop.yaml'))"
+# WARNING:con_dag:以下输出节点未执行（可能被跳过）: 'save'
+# {'audit': False}
+```
+
+对比取舍：若希望「输出为空/不符合预期时仍走兜底逻辑」，应在消费者侧用 `_when_`；
+`_stop_` 只剪 `inputs` 边，断路下游绝对死、无逃生门。

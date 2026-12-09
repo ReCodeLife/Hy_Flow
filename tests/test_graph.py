@@ -145,7 +145,7 @@ def test_when_reference_builds_edge_and_orders_before(write_yaml):
 nodes:
   train:
     _target_: nodes_lib.source
-    when: check
+    _when_: check
   check:
     _target_: nodes_lib.identity
     value: true
@@ -165,7 +165,7 @@ def test_when_reference_unknown_node_raises(write_yaml):
 nodes:
   train:
     _target_: nodes_lib.source
-    when: chek
+    _when_: chek
 """
     )
 
@@ -183,10 +183,10 @@ def test_when_reference_cycle_detected(write_yaml):
 nodes:
   a:
     _target_: nodes_lib.source
-    when: b
+    _when_: b
   b:
     _target_: nodes_lib.source
-    when: a
+    _when_: a
 """
     )
 
@@ -209,7 +209,7 @@ nodes:
     _target_: nodes_lib.identity
     inputs:
       value: check
-    when: check
+    _when_: check
 """
     )
 

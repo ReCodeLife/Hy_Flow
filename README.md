@@ -26,10 +26,11 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **Layered API**: `Workflow.load(path)` builds and exposes `.graph`, `.nodes` and `.topological_order`; `Workflow.run()` executes.
 - **Automatic `_partial_` injection**: users never write Hydra-internal keys; static parameters are bound to the callable at build time and never executed early.
 - **Named dependency mapping**: `inputs: {param: upstream_node}` — explicit and stable against signature reordering.
-- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown `inputs` / `when` references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
+- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown `inputs` / `_when_` references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
 - **Deterministic execution**: serial topological order, each node executed at most once.
 - **Fail-fast**: the first node exception aborts the run (no retries, no partial results), wrapped with the failing node name.
-- **Conditional nodes with `when`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `inputs` dependencies.
+- **Conditional nodes with `_when_`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `inputs` dependencies.
+- **Producer-side termination with `_stop_`**: a node can declare that its own output ends the path; downstream `inputs` dependencies are skipped, while `_when_` references stay independent.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
 
 ## Requirements
@@ -136,7 +137,8 @@ See [examples/](examples/) for a runnable pipeline.
 |---|---|---|
 | `_target_` | yes | Dotted path to an importable Python callable (function, or class). |
 | `inputs` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
-| `when` | no | Upstream node name used as a runtime condition. The node runs only when that output is truthy; see [Conditional skip](#conditional-skip-when). |
+| `_when_` | no | Upstream node name used as a runtime condition. The node runs only when that output is truthy; see [Conditional skip](#conditional-skip-_when_). |
+| `_stop_` | no | Producer-side termination condition: a callable path (string) or a mapping with `_target_` and static parameters. Called with the node's own output; a truthy result terminates downstream `inputs` paths. See [Producer-side termination](#producer-side-termination-_stop_). |
 | *other keys* | no | Every other key is a static parameter, bound to the callable at build time. |
 
 ```yaml
@@ -151,13 +153,14 @@ nodes:
 ### Dependency semantics
 
 - An entry `parameter: upstream` creates a directed edge `upstream → current node`.
-- A `when: upstream` reference also creates an edge `upstream → current node` (deduplicated when the same node is already referenced through `inputs`).
+- A `_when_: upstream` reference also creates an edge `upstream → current node` (deduplicated when the same node is already referenced through `inputs`).
+- A `_stop_` declaration creates **no** graph edge; it is a producer-side control-flow declaration, not a dependency.
 - `inputs` is the **only** mechanism for passing data between nodes at runtime.
 - OmegaConf interpolations (`${...}`) work for reusing static configuration within the same file, but runtime values must flow through `inputs`.
 
-### Conditional skip (`when`)
+### Conditional skip (`_when_`)
 
-Any node may declare `when: upstream_node`. When execution reaches the node, the referenced node's output is evaluated with `bool(value)`:
+Any node may declare `_when_: upstream_node`. When execution reaches the node, the referenced node's output is evaluated with `bool(value)`:
 
 | Referenced node state | Result |
 |---|---|
@@ -173,7 +176,7 @@ nodes:
     _target_: nodes.is_ready
   train:
     _target_: nodes.train
-    when: check          # run only when `check` returns a truthy value
+    _when_: check          # run only when `check` returns a truthy value
   report:
     _target_: nodes.report
     inputs:
@@ -184,8 +187,37 @@ Notes:
 
 - Conditions live in Python: write a callable returning a truthy/falsy value. The library provides no expression DSL.
 - The exact semantics is `bool(value)`. Return an explicit `bool` when `None` / `0` / `""` would be ambiguous. If `bool(value)` raises (for example a numpy array), `WhenEvaluationError` is raised and the run aborts.
-- A `when` reference takes part in cycle detection and must point to a defined node; both are validated at build time.
+- A `_when_` reference takes part in cycle detection and must point to a defined node; both are validated at build time.
 - Logging: the library only emits on the logger named `con_dag` and never configures handlers or levels. Each skipped node emits a `DEBUG` line; when declared `outputs` reference skipped nodes, a single `WARNING` lists them and `run()` still returns the remaining keys.
+
+### Producer-side termination (`_stop_`)
+
+`_when_` is consumer-side gating: a downstream node asks whether an upstream output lets it run. `_stop_` is the dual, producer-side declaration: a node announces that its own output marks the end of this path.
+
+```yaml
+nodes:
+  fetch:
+    _target_: nodes.fetch
+    _stop_: nodes.is_empty        # string form: no static parameters
+  fetch_below:
+    _target_: nodes.fetch
+    _stop_:                      # mapping form: bind static parameters
+      _target_: nodes.below
+      threshold: 3
+```
+
+| Condition result | Behavior |
+|---|---|
+| truthy | the node is **terminated**: it did run and its output stays in the context; every downstream node connected through `inputs` is skipped (cascading), with no escape hatch |
+| falsy | the node behaves exactly as if `_stop_` were not declared |
+
+- The condition receives **the node's own output as its single positional argument** and is evaluated after the node succeeds.
+- Contract: `def condition(output) -> bool`. Extra parameters may be bound as static parameters in the mapping form; they are partial-bound at build time and never executed during `Workflow.load()`.
+- `_stop_` is a reserved key: it never enters static parameters and is never passed to the node callable.
+- `_stop_` produces no graph edges and takes no part in cycle detection or reference validation.
+- `_when_` edges are orthogonal: a terminated node still has its output in the context, so any node referencing it through `_when_` evaluates `bool(output)` normally.
+- A run-time failure (the condition raises, or its result cannot be evaluated with `bool()`) raises `StopEvaluationError` and aborts the run.
+- Trade-off: termination intentionally has **no escape hatch**. If you need fallback handling for an empty/falsy output, express it on the consumer side with `_when_` instead of declaring `_stop_`.
 
 ## Node contract
 
@@ -245,18 +277,20 @@ Validation failures raise `ConfigError` with the node name.
 
 | Exception | Raised when |
 |---|---|
-| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, invalid `when` values, static/`inputs` name conflicts. |
-| `GraphError` | Unknown `inputs` / `when` references, dependency cycles, unknown `outputs`. |
+| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, invalid `_when_` / `_stop_` declarations, static/`inputs` name conflicts. |
+| `GraphError` | Unknown `inputs` / `_when_` references, dependency cycles, unknown `outputs`. |
 | `NodeExecutionError` | During execution; carries `node_name` and the original exception (`__cause__`). |
-| `WhenEvaluationError` | `bool(value)` on a `when` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
+| `WhenEvaluationError` | `bool(value)` on a `_when_` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
+| `StopEvaluationError` | The `_stop_` condition raises, or its result cannot be evaluated with `bool()`; carries `node_name` and the original exception (`__cause__`). |
 
 All exceptions inherit from `ConDagError`.
 
 ## Execution semantics
 
 - Nodes run serially in topological order.
-- A node without `when` runs once; a node with `when` runs only when its condition holds. Each node runs at most once.
+- A node without `_when_` runs once; a node with `_when_` runs only when its condition holds. Each node runs at most once.
 - Skipped nodes are not called and not added to the context; skips cascade to downstream `inputs` dependencies. Skipping is not a failure.
+- A node whose `_stop_` condition holds is **terminated**: it has executed and its output remains in the context, but its `inputs` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
 - The first execution exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
 - `run()` returns a `{node_name: result}` mapping (skipped nodes absent) — or the `outputs` subset declared in YAML.
 
@@ -281,7 +315,7 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
 | `graph.py` | DAG construction, static validation, topological order |
-| `engine.py` | Serial execution loop, `inputs` injection, conditional skip, fail-fast |
+| `engine.py` | Serial execution loop, `inputs` injection, conditional skip, producer-side termination, fail-fast |
 | `errors.py` | Exception types |
 
 The library deliberately avoids Hydra's global `compose`/`initialize` APIs: it uses `OmegaConf.load` and `hydra.utils.instantiate`, so it can be embedded in an application that already uses Hydra.

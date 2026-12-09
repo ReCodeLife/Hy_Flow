@@ -1,0 +1,28 @@
+# 演示 _stop_ 生产者侧断路：transform 声明条件（限长 100，对当前输入恒成立），
+# 其 inputs 下游 save 被级联跳过、不写文件；输出缺失触发 con_dag logger 的 WARNING。
+nodes:
+  load:
+    _target_: examples.example_nodes.load_text
+    path: examples/input.txt
+  transform:
+    _target_: examples.example_nodes.uppercase
+    inputs:
+      text: load
+    _stop_:
+      _target_: examples.example_nodes.is_short
+      limit: 100
+  save:
+    _target_: examples.example_nodes.save_text
+    inputs:
+      text: transform
+    path: examples/output_stop.txt
+  # 正交性演示：transform 虽已终止，但 audit 仅经 _when_ 引用它（数据来自未终止的 load），照常执行
+  audit:
+    _target_: examples.example_nodes.is_short
+    limit: 5
+    inputs:
+      text: load
+    _when_: transform
+
+# 只对外暴露 save 与 audit；save 因断路被跳过时会触发 con_dag logger 的 WARNING
+outputs: [save, audit]

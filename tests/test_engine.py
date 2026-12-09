@@ -7,7 +7,12 @@ import logging
 import pytest
 
 import nodes_lib
-from con_dag import NodeExecutionError, Workflow, WhenEvaluationError
+from con_dag import (
+    NodeExecutionError,
+    StopEvaluationError,
+    Workflow,
+    WhenEvaluationError,
+)
 
 
 def test_chain_executes_in_order_and_passes_results(write_yaml):
@@ -131,7 +136,7 @@ nodes:
   train:
     _target_: nodes_lib.tracked
     value: 1
-    when: check
+    _when_: check
 """
     )
 
@@ -151,7 +156,7 @@ nodes:
   train:
     _target_: nodes_lib.tracked
     value: 1
-    when: check
+    _when_: check
 """
     )
 
@@ -171,11 +176,11 @@ nodes:
   check:
     _target_: nodes_lib.identity
     value: true
-    when: gate
+    _when_: gate
   train:
     _target_: nodes_lib.tracked
     value: 1
-    when: check
+    _when_: check
 """
     )
 
@@ -197,7 +202,7 @@ nodes:
     _target_: nodes_lib.middle
     inputs:
       value: check
-    when: check
+    _when_: check
   report:
     _target_: nodes_lib.sink
     inputs:
@@ -222,7 +227,7 @@ nodes:
   train:
     _target_: nodes_lib.tracked
     value: 1
-    when: check
+    _when_: check
   report:
     _target_: nodes_lib.sink
     inputs:
@@ -250,7 +255,7 @@ nodes:
     _target_: nodes_lib.make_unboolable
   train:
     _target_: nodes_lib.source
-    when: check
+    _when_: check
 """
     )
 
@@ -273,7 +278,7 @@ nodes:
   a:
     _target_: nodes_lib.identity
     value: 1
-    when: check
+    _when_: check
   b:
     _target_: nodes_lib.identity
     value: 2
@@ -304,11 +309,11 @@ nodes:
   a:
     _target_: nodes_lib.identity
     value: 1
-    when: check
+    _when_: check
   b:
     _target_: nodes_lib.identity
     value: 2
-    when: check
+    _when_: check
   c:
     _target_: nodes_lib.identity
     value: 3
@@ -341,7 +346,7 @@ nodes:
   a:
     _target_: nodes_lib.identity
     value: 1
-    when: check
+    _when_: check
 """
     )
 
@@ -368,7 +373,7 @@ nodes:
     _target_: nodes_lib.fail
     inputs:
       value: check
-    when: check
+    _when_: check
 """
     )
 
@@ -376,3 +381,198 @@ nodes:
         Workflow.load(path).run()
 
     assert excinfo.value.node_name == "bad"
+
+
+def test_stop_terminates_inputs_downstream_but_keeps_own_output(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 0
+    _stop_: nodes_lib.is_falsy
+  clean:
+    _target_: nodes_lib.tracked
+    inputs:
+      value: fetch
+  report:
+    _target_: nodes_lib.never
+    inputs:
+      value: clean
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result == {"fetch": 0}
+    assert nodes_lib.CALLS == []
+    assert nodes_lib.EXEC_ORDER == []
+
+
+def test_stop_falsy_behaves_like_no_stop(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.is_falsy
+  clean:
+    _target_: nodes_lib.middle
+    inputs:
+      value: fetch
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result == {"fetch": 1, "clean": 2}
+
+
+def test_stop_does_not_affect_when_reference(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_:
+      _target_: nodes_lib.below
+      threshold: 5
+  clean:
+    _target_: nodes_lib.tracked
+    inputs:
+      value: fetch
+  audit:
+    _target_: nodes_lib.tracked
+    value: 9
+    _when_: fetch
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result["fetch"] == 1
+    assert result["audit"] == 9
+    assert "clean" not in result
+    assert nodes_lib.CALLS == ["tracked"]
+
+
+def test_stop_path_outputs_missing_warns(write_yaml, caplog):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 0
+    _stop_: nodes_lib.is_falsy
+  clean:
+    _target_: nodes_lib.tracked
+    inputs:
+      value: fetch
+outputs: [clean]
+"""
+    )
+
+    with caplog.at_level(logging.WARNING, logger="con_dag"):
+        result = Workflow.load(path).run()
+
+    assert result == {}
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "con_dag" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "clean" in warnings[0].getMessage()
+
+
+def test_stop_function_exception_wrapped(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.stop_raises
+"""
+    )
+
+    with pytest.raises(StopEvaluationError) as excinfo:
+        Workflow.load(path).run()
+
+    error = excinfo.value
+    assert error.node_name == "fetch"
+    assert isinstance(error.__cause__, ValueError)
+
+
+def test_stop_unboolable_result_wrapped(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 1
+    _stop_: nodes_lib.stop_unboolable
+"""
+    )
+
+    with pytest.raises(StopEvaluationError) as excinfo:
+        Workflow.load(path).run()
+
+    assert excinfo.value.node_name == "fetch"
+
+
+def test_stop_and_cascade_emit_debug_logs(write_yaml, caplog):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 0
+    _stop_: nodes_lib.is_falsy
+  clean:
+    _target_: nodes_lib.tracked
+    inputs:
+      value: fetch
+"""
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="con_dag"):
+        Workflow.load(path).run()
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "con_dag" and record.levelno == logging.DEBUG
+    ]
+    assert any("fetch" in message and "_stop_" in message for message in messages)
+    assert any("clean" in message for message in messages)
+
+
+def test_merge_node_dies_when_one_branch_terminated(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  fetch:
+    _target_: nodes_lib.identity
+    value: 0
+    _stop_: nodes_lib.is_falsy
+  b1:
+    _target_: nodes_lib.middle
+    inputs:
+      value: fetch
+  b2:
+    _target_: nodes_lib.source
+  merge:
+    _target_: nodes_lib.sum2
+    inputs:
+      left: b1
+      right: b2
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result == {"fetch": 0, "b2": 1}
+    assert nodes_lib.EXEC_ORDER == ["a"]

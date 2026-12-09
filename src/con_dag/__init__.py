@@ -27,6 +27,7 @@ from .errors import (
     ConDagError,
     GraphError,
     NodeExecutionError,
+    StopEvaluationError,
     WhenEvaluationError,
 )
 from .graph import build_graph, topological_order, validate_graph
@@ -39,6 +40,7 @@ __all__ = [
     "ConfigError",
     "GraphError",
     "NodeExecutionError",
+    "StopEvaluationError",
     "WhenEvaluationError",
 ]
 
