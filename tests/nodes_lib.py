@@ -75,6 +75,17 @@ class UnreadableSignature:
         return value
 
 
+class Unboolable:
+    """``bool()`` 抛异常的对象，用于验证 when 求值失败包装。"""
+
+    def __bool__(self):
+        raise ValueError("truth value is ambiguous")
+
+
+def make_unboolable():
+    return Unboolable()
+
+
 class Box:
     """类节点：构造参数来自上游输出。"""
 

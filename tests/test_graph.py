@@ -137,3 +137,83 @@ nodes:
     wf = Workflow.load(path)
 
     assert wf.topological_order == ["a", "b", "c"]
+
+
+def test_when_reference_builds_edge_and_orders_before(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.source
+    when: check
+  check:
+    _target_: nodes_lib.identity
+    value: true
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.has_edge("check", "train")
+    order = wf.topological_order
+    assert order.index("check") < order.index("train")
+
+
+def test_when_reference_unknown_node_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.source
+    when: chek
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "train" in message
+    assert "chek" in message
+
+
+def test_when_reference_cycle_detected(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.source
+    when: b
+  b:
+    _target_: nodes_lib.source
+    when: a
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "a" in message
+    assert "b" in message
+
+
+def test_when_and_inputs_same_node_single_edge(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  check:
+    _target_: nodes_lib.identity
+    value: true
+  train:
+    _target_: nodes_lib.identity
+    inputs:
+      value: check
+    when: check
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.number_of_edges() == 1
+    assert wf.run()["train"] is True

@@ -15,12 +15,17 @@ from .errors import ConfigError, GraphError
 
 
 def build_graph(nodes: dict[str, Node]) -> nx.DiGraph:
-    """以节点名为顶点、``inputs`` 命名映射为有向边（上游 → 当前节点）建图。"""
+    """以节点名为顶点建图，边来源：``inputs`` 映射与 ``when`` 引用（上游 → 当前节点）。
+
+    networkx 的 DiGraph 天然去重，``when`` 与 ``inputs`` 引用同一节点时只保留一条边。
+    """
     graph = nx.DiGraph()
     graph.add_nodes_from(nodes)
     for name, node in nodes.items():
         for upstream in node.inputs.values():
             graph.add_edge(upstream, name)
+        if node.when is not None:
+            graph.add_edge(node.when, name)
     return graph
 
 
@@ -29,8 +34,9 @@ def validate_graph(
     nodes: dict[str, Node],
     outputs: Iterable[str] | None = None,
 ) -> None:
-    """构图期校验：inputs 引用存在性、同名冲突、环检测、outputs 引用存在性。"""
+    """构图期校验：inputs / when 引用存在性、同名冲突、环检测、outputs 引用存在性。"""
     _validate_input_references(nodes)
+    _validate_when_references(nodes)
     _validate_name_conflicts(nodes)
     _validate_acyclic(graph)
     _validate_outputs(nodes, outputs)
@@ -48,6 +54,14 @@ def _validate_input_references(nodes: dict[str, Node]) -> None:
                 raise GraphError(
                     f"节点 '{name}' 的 inputs 形参 '{param}' 引用了不存在的节点 '{upstream}'"
                 )
+
+
+def _validate_when_references(nodes: dict[str, Node]) -> None:
+    for name, node in nodes.items():
+        if node.when is not None and node.when not in nodes:
+            raise GraphError(
+                f"节点 '{name}' 的 when 引用了不存在的节点 '{node.when}'"
+            )
 
 
 def _validate_name_conflicts(nodes: dict[str, Node]) -> None:

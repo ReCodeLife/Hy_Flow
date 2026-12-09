@@ -22,7 +22,13 @@ import networkx as nx
 
 from .config import Node, load_workflow
 from .engine import execute
-from .errors import ConfigError, ConDagError, GraphError, NodeExecutionError
+from .errors import (
+    ConfigError,
+    ConDagError,
+    GraphError,
+    NodeExecutionError,
+    WhenEvaluationError,
+)
 from .graph import build_graph, topological_order, validate_graph
 
 __all__ = [
@@ -33,6 +39,7 @@ __all__ = [
     "ConfigError",
     "GraphError",
     "NodeExecutionError",
+    "WhenEvaluationError",
 ]
 
 

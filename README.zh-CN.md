@@ -26,9 +26,10 @@ result = con_dag.run("workflow.yaml")
 - **分层 API**：`Workflow.load(path)` 完成构建并暴露 `.graph`、`.nodes`、`.topological_order`；`Workflow.run()` 执行。
 - **自动注入 `_partial_`**：用户永远不需要书写 Hydra 内部键；静态参数在构建期绑定到 callable，绝不提前执行。
 - **命名依赖映射**：`inputs: {形参名: 上游节点名}`，语义显式，上游签名重排不影响下游。
-- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
-- **确定性执行**：按拓扑序串行执行，每个节点恰好执行一次。
+- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的 `inputs` / `when` 节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
+- **确定性执行**：按拓扑序串行执行，每个节点至多执行一次。
 - **fail-fast**：任一节点抛异常立即终止（无重试、无部分结果），异常携带出错节点名。
+- **`when` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `inputs` 级联到所有下游。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
 
 ## 环境要求
@@ -135,6 +136,7 @@ print(wf.run())
 |---|---|---|
 | `_target_` | 是 | 指向可导入 Python callable（函数或类）的点分路径。 |
 | `inputs` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
+| `when` | 否 | 上游节点名，作为运行期条件。仅当该节点输出为 truthy 时执行当前节点，见[条件跳过](#条件跳过-when)。 |
 | *其余字段* | 否 | 全部作为静态参数，在构建期绑定到 callable。 |
 
 ```yaml
@@ -149,8 +151,41 @@ nodes:
 ### 依赖语义
 
 - 一条 `形参: 上游节点` 记录生成一条有向边 `上游 → 当前节点`。
+- 一条 `when: 上游节点` 引用同样生成有向边 `上游 → 当前节点`（与 `inputs` 引用同一节点时边自动去重）。
 - `inputs` 是节点间**唯一**的运行时数据传递方式。
 - OmegaConf 插值（`${...}`）可用于同文件静态配置复用，但运行时值必须通过 `inputs` 流动。
+
+### 条件跳过（`when`）
+
+任意节点都可声明 `when: 上游节点`。执行到达该节点时，会对被引用节点的输出做 `bool(value)` 求值：
+
+| 被引用节点状态 | 结果 |
+|---|---|
+| 已执行且输出 truthy | 当前节点执行 |
+| 已执行且输出 falsy | 当前节点跳过 |
+| 已被跳过（无输出） | 视为 falsy → 当前节点跳过 |
+
+被跳过的节点不会被调用、不会写入结果上下文；所有在 `inputs` 中依赖它的节点也会被跳过（级联）。跳过是合法路径而非失败：不抛 `NodeExecutionError`，也不破坏 fail-fast。
+
+```yaml
+nodes:
+  check:
+    _target_: nodes.is_ready
+  train:
+    _target_: nodes.train
+    when: check          # 仅当 check 返回 truthy 时执行
+  report:
+    _target_: nodes.report
+    inputs:
+      value: train       # train 被跳过时自动级联跳过
+```
+
+说明：
+
+- 条件逻辑留在 Python：写一个返回 truthy/falsy 的 callable 即可，库不提供表达式 DSL。
+- 精确语义是 `bool(value)`。若 `None` / `0` / `""` 等存在歧义，请在条件节点里返回显式 `bool`。若 `bool(value)` 抛异常（如 numpy 数组），会抛 `WhenEvaluationError` 并终止执行。
+- `when` 引用参与环检测，且必须指向已定义节点；两者均在构建期校验。
+- 日志：库只在名为 `con_dag` 的 logger 上 emit，绝不配置 handler 或级别。每个被跳过的节点记一条 `DEBUG`；当声明的 `outputs` 引用了被跳过的节点时，以单条 `WARNING` 列出缺失项，`run()` 仍返回其余键。
 
 ## 节点契约
 
@@ -210,24 +245,26 @@ nodes:
 
 | 异常 | 触发场景 |
 |---|---|
-| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、静态参数与 `inputs` 同名冲突。 |
-| `GraphError` | `inputs` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
+| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、非法 `when` 值、静态参数与 `inputs` 同名冲突。 |
+| `GraphError` | `inputs` / `when` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
 | `NodeExecutionError` | 执行期；携带 `node_name` 与原始异常（`__cause__`）。 |
+| `WhenEvaluationError` | `when` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
 
 所有异常均继承自 `ConDagError`。
 
 ## 执行语义
 
 - 节点按拓扑序串行执行。
-- 每个节点恰好调用一次。
-- 第一个异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
-- `run()` 返回 `{节点名: 结果}` 映射，或 YAML 中声明的 `outputs` 子集。
+- 未声明 `when` 的节点执行一次；声明 `when` 的节点仅在条件为真时执行，每个节点至多执行一次。
+- 被跳过的节点不调用、不写入上下文，并沿 `inputs` 级联跳过；跳过不是失败，不触发 fail-fast。
+- 第一个执行异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
+- `run()` 返回 `{节点名: 结果}` 映射（被跳过的节点不在其中），或 YAML 中声明的 `outputs` 子集。
 
 ## 非目标
 
 - 并行执行（线程/进程）
 - 重试、超时、缓存、断点续跑
-- 条件分支/控制流、单节点多输出
+- 表达式 DSL、循环（for-each / while）、子工作流、单节点多输出
 - CLI 与可视化界面
 
 ## 实现原理
@@ -244,7 +281,7 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
-| `engine.py` | 串行执行循环、`inputs` 注入、fail-fast |
+| `engine.py` | 串行执行循环、`inputs` 注入、条件跳过、fail-fast |
 | `errors.py` | 异常类型 |
 
 库刻意不使用 Hydra 的全局 `compose`/`initialize` API，而是采用 `OmegaConf.load` + `hydra.utils.instantiate`，因此可以嵌入到已经使用 Hydra 的应用中而不产生全局状态冲突。

@@ -16,3 +16,8 @@ def uppercase(text: str) -> str:
 def save_text(text: str, path: str) -> str:
     Path(path).write_text(text, encoding="utf-8")
     return path
+
+
+def is_short(text: str, limit: int = 5) -> bool:
+    """条件节点：输出 truthy/falsy，供 ``when`` 求值。"""
+    return len(text) < limit

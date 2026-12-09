@@ -274,3 +274,63 @@ nodes:
         Workflow.load(path)
 
     assert "factor" in str(excinfo.value)
+
+
+def test_when_parsed_and_excluded_from_static_kwargs(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  check:
+    _target_: nodes_lib.identity
+    value: true
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    when: check
+"""
+    )
+
+    wf = Workflow.load(path)
+    node = wf.nodes["train"]
+
+    assert node.when == "check"
+    assert node.static_kwargs == {"value": 1}
+    assert "when" not in node.static_kwargs
+    assert isinstance(node.fn, functools.partial)
+    assert "when" not in node.fn.keywords
+
+
+def test_when_non_string_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    when: 3
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "train" in message
+    assert "when" in message
+
+
+def test_when_empty_string_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    when: ""
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    assert "train" in str(excinfo.value)

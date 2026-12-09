@@ -26,9 +26,10 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **Layered API**: `Workflow.load(path)` builds and exposes `.graph`, `.nodes` and `.topological_order`; `Workflow.run()` executes.
 - **Automatic `_partial_` injection**: users never write Hydra-internal keys; static parameters are bound to the callable at build time and never executed early.
 - **Named dependency mapping**: `inputs: {param: upstream_node}` — explicit and stable against signature reordering.
-- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
-- **Deterministic execution**: serial topological order, each node executed exactly once.
+- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown `inputs` / `when` references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
+- **Deterministic execution**: serial topological order, each node executed at most once.
 - **Fail-fast**: the first node exception aborts the run (no retries, no partial results), wrapped with the failing node name.
+- **Conditional nodes with `when`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `inputs` dependencies.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
 
 ## Requirements
@@ -135,6 +136,7 @@ See [examples/](examples/) for a runnable pipeline.
 |---|---|---|
 | `_target_` | yes | Dotted path to an importable Python callable (function, or class). |
 | `inputs` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
+| `when` | no | Upstream node name used as a runtime condition. The node runs only when that output is truthy; see [Conditional skip](#conditional-skip-when). |
 | *other keys* | no | Every other key is a static parameter, bound to the callable at build time. |
 
 ```yaml
@@ -149,8 +151,41 @@ nodes:
 ### Dependency semantics
 
 - An entry `parameter: upstream` creates a directed edge `upstream → current node`.
+- A `when: upstream` reference also creates an edge `upstream → current node` (deduplicated when the same node is already referenced through `inputs`).
 - `inputs` is the **only** mechanism for passing data between nodes at runtime.
 - OmegaConf interpolations (`${...}`) work for reusing static configuration within the same file, but runtime values must flow through `inputs`.
+
+### Conditional skip (`when`)
+
+Any node may declare `when: upstream_node`. When execution reaches the node, the referenced node's output is evaluated with `bool(value)`:
+
+| Referenced node state | Result |
+|---|---|
+| Executed, output truthy | current node executes |
+| Executed, output falsy | current node is skipped |
+| Skipped (no output) | treated as falsy → current node is skipped |
+
+A skipped node is never called and never enters the result context. Every node that lists it in `inputs` is skipped as well (cascade). Skipping is a legal path, not a failure: it does not raise `NodeExecutionError` and does not break fail-fast.
+
+```yaml
+nodes:
+  check:
+    _target_: nodes.is_ready
+  train:
+    _target_: nodes.train
+    when: check          # run only when `check` returns a truthy value
+  report:
+    _target_: nodes.report
+    inputs:
+      value: train       # skipped automatically when `train` is skipped
+```
+
+Notes:
+
+- Conditions live in Python: write a callable returning a truthy/falsy value. The library provides no expression DSL.
+- The exact semantics is `bool(value)`. Return an explicit `bool` when `None` / `0` / `""` would be ambiguous. If `bool(value)` raises (for example a numpy array), `WhenEvaluationError` is raised and the run aborts.
+- A `when` reference takes part in cycle detection and must point to a defined node; both are validated at build time.
+- Logging: the library only emits on the logger named `con_dag` and never configures handlers or levels. Each skipped node emits a `DEBUG` line; when declared `outputs` reference skipped nodes, a single `WARNING` lists them and `run()` still returns the remaining keys.
 
 ## Node contract
 
@@ -210,24 +245,26 @@ Validation failures raise `ConfigError` with the node name.
 
 | Exception | Raised when |
 |---|---|
-| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, static/`inputs` name conflicts. |
-| `GraphError` | Unknown `inputs` references, dependency cycles, unknown `outputs`. |
+| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, invalid `when` values, static/`inputs` name conflicts. |
+| `GraphError` | Unknown `inputs` / `when` references, dependency cycles, unknown `outputs`. |
 | `NodeExecutionError` | During execution; carries `node_name` and the original exception (`__cause__`). |
+| `WhenEvaluationError` | `bool(value)` on a `when` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
 
 All exceptions inherit from `ConDagError`.
 
 ## Execution semantics
 
 - Nodes run serially in topological order.
-- Each node is called exactly once.
-- The first exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
-- `run()` returns a `{node_name: result}` mapping — or the `outputs` subset declared in YAML.
+- A node without `when` runs once; a node with `when` runs only when its condition holds. Each node runs at most once.
+- Skipped nodes are not called and not added to the context; skips cascade to downstream `inputs` dependencies. Skipping is not a failure.
+- The first execution exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
+- `run()` returns a `{node_name: result}` mapping (skipped nodes absent) — or the `outputs` subset declared in YAML.
 
 ## Non-goals
 
 - Parallel execution (threads/processes)
 - Retries, timeouts, caching, resumable runs
-- Conditional branches / control flow, multiple outputs per node
+- Expression DSL, loops (for-each / while), sub-workflows, multiple outputs per node
 - CLI and UI
 
 ## How it works
@@ -244,7 +281,7 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
 | `graph.py` | DAG construction, static validation, topological order |
-| `engine.py` | Serial execution loop, `inputs` injection, fail-fast |
+| `engine.py` | Serial execution loop, `inputs` injection, conditional skip, fail-fast |
 | `errors.py` | Exception types |
 
 The library deliberately avoids Hydra's global `compose`/`initialize` APIs: it uses `OmegaConf.load` and `hydra.utils.instantiate`, so it can be embedded in an application that already uses Hydra.

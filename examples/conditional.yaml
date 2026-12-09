@@ -1,0 +1,23 @@
+# 演示 when 条件跳过：check 输出 False，save 被跳过、不写文件
+nodes:
+  load:
+    _target_: examples.example_nodes.load_text
+    path: examples/input.txt
+  transform:
+    _target_: examples.example_nodes.uppercase
+    inputs:
+      text: load
+  check:
+    _target_: examples.example_nodes.is_short
+    limit: 5
+    inputs:
+      text: transform
+  save:
+    _target_: examples.example_nodes.save_text
+    inputs:
+      text: transform
+    path: examples/output_conditional.txt
+    when: check
+
+# 只对外暴露 save；save 被跳过时会触发 con_dag logger 的 WARNING
+outputs: [save]

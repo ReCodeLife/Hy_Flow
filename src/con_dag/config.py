@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 from .errors import ConfigError
 
 #: 节点配置中的保留键，其余键一律视为静态参数
-RESERVED_KEYS = frozenset({"_target_", "inputs"})
+RESERVED_KEYS = frozenset({"_target_", "inputs", "when"})
 
 #: 可作为关键字传入的形参种类
 _KEYWORD_KINDS = (
@@ -35,12 +35,14 @@ class Node:
     - ``fn``：绑定了静态参数的 callable（``functools.partial``），构建期未执行
     - ``inputs``：形参名 → 上游节点名
     - ``static_kwargs``：节点配置中除保留键外的所有键
+    - ``when``：可选的运行期条件引用（上游节点名）
     """
 
     name: str
     fn: Callable[..., Any]
     inputs: dict[str, str] = field(default_factory=dict)
     static_kwargs: dict[str, Any] = field(default_factory=dict)
+    when: str | None = None
 
 
 def load_workflow(yaml_path: str) -> tuple[dict[str, Node], list[str] | None]:
@@ -92,6 +94,7 @@ def _build_node(name: str, raw: Any) -> Node:
         raise ConfigError(f"节点 '{name}' 的 '_target_' 必须是非空字符串")
 
     inputs = _parse_inputs(name, raw.get("inputs"))
+    when = _parse_when(name, raw.get("when"))
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
 
     raw_callable = _resolve_callable(name, target)
@@ -104,7 +107,18 @@ def _build_node(name: str, raw: Any) -> Node:
     except Exception as exc:  # noqa: BLE001
         raise ConfigError(f"节点 '{name}' 实例化失败: {exc}") from exc
 
-    return Node(name=name, fn=bound, inputs=inputs, static_kwargs=static_kwargs)
+    return Node(name=name, fn=bound, inputs=inputs, static_kwargs=static_kwargs, when=when)
+
+
+def _parse_when(name: str, raw_when: Any) -> str | None:
+    if raw_when is None:
+        return None
+    if not isinstance(raw_when, str) or not raw_when:
+        raise ConfigError(
+            f"节点 '{name}' 的 'when' 必须是非空字符串（上游节点名），"
+            f"实际为 {raw_when!r}"
+        )
+    return raw_when
 
 
 def _parse_inputs(name: str, raw_inputs: Any) -> dict[str, str]:

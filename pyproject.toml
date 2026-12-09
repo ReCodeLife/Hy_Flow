@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "con_dag"
-version = "0.1.0"
+version = "0.1.1"
 description = "轻量进程内 YAML 工作流库：解析 → 构图 → 执行"
 readme = "README.md"
 requires-python = ">=3.12"

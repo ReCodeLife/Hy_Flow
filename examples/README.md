@@ -42,3 +42,20 @@ print(wf.run())                                       # 执行
 - 无默认值的必填参数必须由 `inputs` 或静态参数提供。
 
 校验失败抛 `ConfigError`，带节点名；执行期节点异常包装为 `NodeExecutionError`（fail-fast，无重试）。
+
+## 条件跳过示例
+
+`conditional.yaml` 演示 `when`：`check` 返回 False，`save` 被跳过（不写文件），并触发 `con_dag` logger 的 WARNING。
+
+```powershell
+pixi run python -c "import con_dag; print(con_dag.run('examples/conditional.yaml'))"
+# WARNING:con_dag:以下输出节点未执行（可能被跳过）: 'save'
+# {}
+```
+
+打开 DEBUG 日志可看到跳过原因：
+
+```powershell
+pixi run python -c "import logging, con_dag; logging.basicConfig(level=logging.DEBUG); print(con_dag.run('examples/conditional.yaml'))"
+# DEBUG:con_dag:节点 'save' 的 when 条件为假（引用节点 'check'），跳过
+```
