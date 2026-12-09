@@ -27,6 +27,7 @@ from .errors import (
     ConDagError,
     GraphError,
     NodeExecutionError,
+    NodeOutputError,
     StopEvaluationError,
     WhenEvaluationError,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "ConfigError",
     "GraphError",
     "NodeExecutionError",
+    "NodeOutputError",
     "StopEvaluationError",
     "WhenEvaluationError",
 ]

@@ -15,6 +15,8 @@ def reset_nodes_lib():
     nodes_lib.EXEC_ORDER.clear()
     nodes_lib.FAIL_CALLS.clear()
     nodes_lib.STOP_CALLS.clear()
+    nodes_lib.RETURNED_MAPPINGS.clear()
+    nodes_lib.STOP_ARGS.clear()
     nodes_lib.Multiplier.constructed = 0
     nodes_lib.Box.constructed = 0
     yield

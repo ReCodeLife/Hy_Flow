@@ -30,7 +30,8 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **Deterministic execution**: serial topological order, each node executed at most once.
 - **Fail-fast**: the first node exception aborts the run (no retries, no partial results), wrapped with the failing node name.
 - **Conditional nodes with `_when_`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `inputs` dependencies.
-- **Producer-side termination with `_stop_`**: a node can declare that its own output ends the path; downstream `inputs` dependencies are skipped, while `_when_` references stay independent.
+- **Producer-side termination, two sources**: a node can return `_stop_: true` in its output envelope, or declare a `_stop_` condition function in YAML; either one terminates its `inputs` downstream while `_when_` references stay independent.
+- **Output envelope (`_res_` / `_stop_`)**: return `{"_res_": value, "_stop_": true}` to carry a scalar payload alongside a stop signal. Non-mapping outputs keep working unchanged.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
 
 ## Requirements
@@ -138,7 +139,7 @@ See [examples/](examples/) for a runnable pipeline.
 | `_target_` | yes | Dotted path to an importable Python callable (function, or class). |
 | `inputs` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
 | `_when_` | no | Upstream node name used as a runtime condition. The node runs only when that output is truthy; see [Conditional skip](#conditional-skip-_when_). |
-| `_stop_` | no | Producer-side termination condition: a callable path (string) or a mapping with `_target_` and static parameters. Called with the node's own output; a truthy result terminates downstream `inputs` paths. See [Producer-side termination](#producer-side-termination-_stop_). |
+| `_stop_` | no | Producer-side termination condition: a callable path (string) or a mapping with `_target_` and static parameters. Called with the node's normalized payload; it MUST return `bool`; `true` terminates downstream `inputs` paths. A `_stop_: true` in the node's return value is an equivalent, higher-priority source. See [Producer-side termination](#producer-side-termination-_stop_). |
 | *other keys* | no | Every other key is a static parameter, bound to the callable at build time. |
 
 ```yaml
@@ -186,13 +187,43 @@ nodes:
 Notes:
 
 - Conditions live in Python: write a callable returning a truthy/falsy value. The library provides no expression DSL.
-- The exact semantics is `bool(value)`. Return an explicit `bool` when `None` / `0` / `""` would be ambiguous. If `bool(value)` raises (for example a numpy array), `WhenEvaluationError` is raised and the run aborts.
+- The exact semantics is `bool(value)` on the referenced node's **normalized payload**. `_res_` and `_stop_` are never visible to `_when_`, and a stopped/terminated node still just exposes its payload. Return an explicit `bool` when `None` / `0` / `""` would be ambiguous. If `bool(value)` raises (for example a numpy array), `WhenEvaluationError` is raised and the run aborts.
 - A `_when_` reference takes part in cycle detection and must point to a defined node; both are validated at build time.
 - Logging: the library only emits on the logger named `con_dag` and never configures handlers or levels. Each skipped node emits a `DEBUG` line; when declared `outputs` reference skipped nodes, a single `WARNING` lists them and `run()` still returns the remaining keys.
+
+### Output envelope (`_res_` / `_stop_`)
+
+A node may return a plain value (string, number, DataFrame, ...). It may also return a **mapping envelope** at the top level:
+
+```python
+def fetch():
+    if rows == 0:
+        return {"_res_": None, "_stop_": True}
+    return {"_res_": rows, "_stop_": False}
+```
+
+| Key | Meaning |
+|---|---|
+| `_res_` | payload slot: the node's value becomes this entry |
+| `_stop_` | stop signal: MUST be `bool`; `true` terminates downstream `inputs` paths |
+
+Rules:
+
+- `_res_` present → payload is `raw["_res_"]`. Any other key besides `_res_`/`_stop_` is ignored, with a single `WARNING` on the `con_dag` logger listing the node name and the ignored keys.
+- `_res_` absent → the mapping itself is the payload after removing `_stop_`. Returning only `{"_stop_": True}` therefore yields an empty payload `{}`; use `_res_` when you need to keep a value.
+- Non-mapping output → payload is the value itself and stop is `false` (internally equivalent to an implicit `_res_` carrier).
+- The envelope is recognized **only at the top level**; nested mappings are never scanned.
+- The library never mutates the object your node returns; payloads are built by copying.
+- `_res_` and `_stop_` are reserved framework keys: the engine normalizes every result to `(payload, stop)` and stores only the payload. They never enter the context, are never injected into downstream parameters, never take part in `_when_`, and never appear in `run()` results.
 
 ### Producer-side termination (`_stop_`)
 
 `_when_` is consumer-side gating: a downstream node asks whether an upstream output lets it run. `_stop_` is the dual, producer-side declaration: a node announces that its own output marks the end of this path.
+
+There are **two sources**, OR-combined:
+
+1. **Return-value signal** — the node returns a mapping whose top level contains `_stop_`.
+2. **Configuration condition function** — the node declares `_stop_` in YAML.
 
 ```yaml
 nodes:
@@ -206,17 +237,29 @@ nodes:
       threshold: 3
 ```
 
+```python
+# return-value source: the node decides based on its full internal state
+def fetch():
+    if rows == 0:
+        return {"_res_": None, "_stop_": True}
+    return {"_res_": rows, "_stop_": False}
+```
+
+Evaluation order: the return-value signal is read first. If it is `true`, the node is terminated and the configuration condition function is **not called**. Otherwise (false or absent) the configuration function runs, if declared.
+
 | Condition result | Behavior |
 |---|---|
-| truthy | the node is **terminated**: it did run and its output stays in the context; every downstream node connected through `inputs` is skipped (cascading), with no escape hatch |
-| falsy | the node behaves exactly as if `_stop_` were not declared |
+| `True` (from either source) | the node is **terminated**: it did run and its payload stays in the context; every downstream node connected through `inputs` is skipped (cascading), with no escape hatch |
+| `False` / absent (from both sources) | the node behaves exactly as if `_stop_` were not declared |
 
-- The condition receives **the node's own output as its single positional argument** and is evaluated after the node succeeds.
-- Contract: `def condition(output) -> bool`. Extra parameters may be bound as static parameters in the mapping form; they are partial-bound at build time and never executed during `Workflow.load()`.
+- **Strict boolean**: both sources MUST return a real `bool`. A non-bool return-value `_stop_` raises `NodeOutputError`; a non-bool configuration result raises `StopEvaluationError`. `numpy.bool_` is not `bool` — convert with `bool(...)` on your side.
+- The configuration condition receives **the node's normalized payload as its single positional argument** (not the raw envelope), evaluated after the node succeeds.
+- Contract: `def condition(payload) -> bool`. Extra parameters may be bound as static parameters in the mapping form; they are partial-bound at build time and never executed during `Workflow.load()`.
 - `_stop_` is a reserved key: it never enters static parameters and is never passed to the node callable.
 - `_stop_` produces no graph edges and takes no part in cycle detection or reference validation.
-- `_when_` edges are orthogonal: a terminated node still has its output in the context, so any node referencing it through `_when_` evaluates `bool(output)` normally.
-- A run-time failure (the condition raises, or its result cannot be evaluated with `bool()`) raises `StopEvaluationError` and aborts the run.
+- `_when_` edges are orthogonal and see only plain payload data: a terminated node still has its payload in the context, so any node referencing it through `_when_` evaluates `bool(payload)` normally — neither the stop signal nor the configuration condition takes part.
+- Logging: a termination emits exactly one `DEBUG` line on the `con_dag` logger with the node name and the trigger source; no such line is emitted when nothing stops.
+- Selection guidance: use the configuration function for pure, framework-agnostic predicates (`def is_empty(payload) -> bool`); return `_stop_` from the node when the decision needs state computed inside the node.
 - Trade-off: termination intentionally has **no escape hatch**. If you need fallback handling for an empty/falsy output, express it on the consumer side with `_when_` instead of declaring `_stop_`.
 
 ## Node contract
@@ -281,7 +324,8 @@ Validation failures raise `ConfigError` with the node name.
 | `GraphError` | Unknown `inputs` / `_when_` references, dependency cycles, unknown `outputs`. |
 | `NodeExecutionError` | During execution; carries `node_name` and the original exception (`__cause__`). |
 | `WhenEvaluationError` | `bool(value)` on a `_when_` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
-| `StopEvaluationError` | The `_stop_` condition raises, or its result cannot be evaluated with `bool()`; carries `node_name` and the original exception (`__cause__`). |
+| `NodeOutputError` | A node returned `_stop_` that is not a `bool`; carries `node_name` and the offending value. |
+| `StopEvaluationError` | The `_stop_` condition function raises, or returns a non-`bool`; carries `node_name` and the original exception (`__cause__`) or the offending result. |
 
 All exceptions inherit from `ConDagError`.
 
@@ -290,7 +334,8 @@ All exceptions inherit from `ConDagError`.
 - Nodes run serially in topological order.
 - A node without `_when_` runs once; a node with `_when_` runs only when its condition holds. Each node runs at most once.
 - Skipped nodes are not called and not added to the context; skips cascade to downstream `inputs` dependencies. Skipping is not a failure.
-- A node whose `_stop_` condition holds is **terminated**: it has executed and its output remains in the context, but its `inputs` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
+- A node terminated by either `_stop_` source is **terminated**: it has executed and its payload remains in the context, but its `inputs` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
+- Every node result is normalized to `(payload, stop)`; `_res_`/`_stop_` never leak into the context, downstream parameters, `_when_`, or `run()` results.
 - The first execution exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
 - `run()` returns a `{node_name: result}` mapping (skipped nodes absent) — or the `outputs` subset declared in YAML.
 

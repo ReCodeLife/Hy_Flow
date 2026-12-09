@@ -16,6 +16,12 @@ FAIL_CALLS: list[str] = []
 #: ``tracked_stop`` 的调用记录，用于验证构建阶段不执行 stop 条件
 STOP_CALLS: list[str] = []
 
+#: 节点返回的原始映射引用，用于验证引擎不原地修改
+RETURNED_MAPPINGS: list[dict[str, Any]] = []
+
+#: 配置级 stop 条件函数收到的实参，用于验证入参为归一化载荷
+STOP_ARGS: list[Any] = []
+
 
 def identity(value):
     return value
@@ -126,6 +132,76 @@ def stop_raises(value):
 
 def stop_unboolable(value):
     return make_unboolable()
+
+
+def stop_nonbool(value):
+    return 1
+
+
+def stop_true(value):
+    return True
+
+
+def stop_numpy_bool(value):
+    import numpy as np
+
+    return np.bool_(True)
+
+
+def track_stop(value):
+    """记录收到的实参并返回 False，用于验证条件函数入参。"""
+    STOP_ARGS.append(value)
+    return False
+
+
+def emit_res(value=None):
+    """返回值信封：仅 ``_res_`` 载荷槽。"""
+    return {"_res_": value}
+
+
+def emit_res_and_stop(value=None, stop=False):
+    """返回值信封：``_res_`` 载荷槽 + ``_stop_`` 布尔信号。"""
+    return {"_res_": value, "_stop_": stop}
+
+
+def emit_stop_and_rows(value=None, stop=False):
+    """返回值信封：``_stop_`` 布尔信号 + 普通键（无 ``_res_``）。"""
+    return {"_stop_": stop, "rows": value}
+
+
+def emit_stop_only():
+    return {"_stop_": True}
+
+
+def emit_stop_false_only():
+    return {"_stop_": False}
+
+
+def emit_nested_stop():
+    return {"data": {"_stop_": True}}
+
+
+def emit_res_with_extra():
+    return {"_res_": 0, "_stop_": True, "reason": "empty"}
+
+
+def emit_nonbool_stop_string():
+    return {"_stop_": "false"}
+
+
+def emit_nonbool_stop_number():
+    return {"_stop_": 1}
+
+
+def emit_nonbool_stop_null():
+    return {"_stop_": None}
+
+
+def emit_stop_mapping(value=None):
+    """返回含 ``_stop_`` 的映射并保留引用，用于验证原对象不被修改。"""
+    result = {"_stop_": False, "rows": value}
+    RETURNED_MAPPINGS.append(result)
+    return result
 
 
 UNREADABLE = UnreadableSignature()

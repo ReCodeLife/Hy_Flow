@@ -30,7 +30,8 @@ result = con_dag.run("workflow.yaml")
 - **确定性执行**：按拓扑序串行执行，每个节点至多执行一次。
 - **fail-fast**：任一节点抛异常立即终止（无重试、无部分结果），异常携带出错节点名。
 - **`_when_` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `inputs` 级联到所有下游。
-- **`_stop_` 生产者侧断路**：节点可声明自己的输出是这条路的终点；其 `inputs` 下游被级联跳过，而 `_when_` 引用不受影响。
+- **`_stop_` 生产者侧断路，双源并存**：节点可在返回值中携带 `_stop_: true`，也可在 YAML 中声明 `_stop_` 条件函数；任一成立即终止其 `inputs` 下游，而 `_when_` 引用不受影响。
+- **输出信封（`_res_` / `_stop_`）**：返回 `{"_res_": 值, "_stop_": true}` 即可让标量结果与停止信号并存；非映射输出保持原有行为不变。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
 
 ## 环境要求
@@ -138,7 +139,7 @@ print(wf.run())
 | `_target_` | 是 | 指向可导入 Python callable（函数或类）的点分路径。 |
 | `inputs` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
 | `_when_` | 否 | 上游节点名，作为运行期条件。仅当该节点输出为 truthy 时执行当前节点，见[条件跳过](#条件跳过-_when_)。 |
-| `_stop_` | 否 | 生产者侧断路条件：条件函数路径（字符串）或含 `_target_` 与静态参数的映射。以本节点输出为唯一位置实参调用；truthy 时终止其 `inputs` 下游，见[生产者侧断路](#生产者侧断路-_stop_)。 |
+| `_stop_` | 否 | 生产者侧断路条件：条件函数路径（字符串）或含 `_target_` 与静态参数的映射。以本节点归一化载荷为唯一位置实参调用；MUST 返回 `bool`；`true` 时终止其 `inputs` 下游。节点返回值中的 `_stop_: true` 是等价且优先级更高的另一来源，见[生产者侧断路](#生产者侧断路-_stop_)。 |
 | *其余字段* | 否 | 全部作为静态参数，在构建期绑定到 callable。 |
 
 ```yaml
@@ -186,13 +187,43 @@ nodes:
 说明：
 
 - 条件逻辑留在 Python：写一个返回 truthy/falsy 的 callable 即可，库不提供表达式 DSL。
-- 精确语义是 `bool(value)`。若 `None` / `0` / `""` 等存在歧义，请在条件节点里返回显式 `bool`。若 `bool(value)` 抛异常（如 numpy 数组），会抛 `WhenEvaluationError` 并终止执行。
+- 精确语义是对被引用节点的**归一化载荷**做 `bool(value)`；`_res_` 与 `_stop_` 对 `_when_` 永远不可见，已终止节点也只暴露其载荷。若 `None` / `0` / `""` 等存在歧义，请在条件节点里返回显式 `bool`。若 `bool(value)` 抛异常（如 numpy 数组），会抛 `WhenEvaluationError` 并终止执行。
 - `_when_` 引用参与环检测，且必须指向已定义节点；两者均在构建期校验。
 - 日志：库只在名为 `con_dag` 的 logger 上 emit，绝不配置 handler 或级别。每个被跳过的节点记一条 `DEBUG`；当声明的 `outputs` 引用了被跳过的节点时，以单条 `WARNING` 列出缺失项，`run()` 仍返回其余键。
+
+### 输出信封（`_res_` / `_stop_`）
+
+节点可以返回普通值（字符串、数字、DataFrame 等），也可以在顶层返回**映射信封**：
+
+```python
+def fetch():
+    if rows == 0:
+        return {"_res_": None, "_stop_": True}
+    return {"_res_": rows, "_stop_": False}
+```
+
+| 键 | 含义 |
+|---|---|
+| `_res_` | 载荷槽：节点值即该键的值 |
+| `_stop_` | 停止信号：MUST 为 `bool`；`true` 时终止其 `inputs` 下游 |
+
+规则：
+
+- 含 `_res_`：payload 为 `raw["_res_"]`；除 `_res_`/`_stop_` 外的其他键被忽略，并通过 `con_dag` logger 记一条 `WARNING`（含节点名与被忽略的键）。
+- 不含 `_res_`：payload 为移除 `_stop_` 后的映射本身。因此只返回 `{"_stop_": True}` 时 payload 为空 `{}`；需要保留数据请用 `_res_` 承载。
+- 非映射输出：payload 为返回值本身、stop 为 `false`（内部等价于自动 `_res_` 承载），行为与变更前一致。
+- 信封**只在顶层识别**，嵌套映射不会被扫描。
+- 库绝不原地修改节点返回的对象；payload 通过复制构造。
+- `_res_` 与 `_stop_` 是框架保留键：引擎把每个结果归一化为 `(payload, stop)` 并只存 payload。它们不进入上下文、不注入下游参数、不参与 `_when_`、不出现在 `run()` 返回值中。
 
 ### 生产者侧断路（`_stop_`）
 
 `_when_` 是消费者侧门控：下游节点询问上游输出是否允许自己运行。`_stop_` 是对偶的生产者侧声明：节点宣布自己的输出是这条路的终点。
+
+断路有**两个来源**，OR 合并：
+
+1. **返回值信号**——节点返回的映射顶层含 `_stop_`。
+2. **配置级条件函数**——节点在 YAML 中声明 `_stop_`。
 
 ```yaml
 nodes:
@@ -206,17 +237,29 @@ nodes:
       threshold: 3
 ```
 
+```python
+# 返回值来源：节点根据完整内部状态自行决定
+def fetch():
+    if rows == 0:
+        return {"_res_": None, "_stop_": True}
+    return {"_res_": rows, "_stop_": False}
+```
+
+求值顺序：先读返回值信号；其为 `true` 时节点终止且**不再调用**配置级条件函数；为 `false` 或缺省时才调用配置级条件函数（若已声明）。
+
 | 条件结果 | 行为 |
 |---|---|
-| truthy | 该节点**已终止**：它确实执行过、输出保留在上下文；所有经 `inputs` 连接的下游节点级联跳过，无逃生门 |
-| falsy | 该节点行为与未声明 `_stop_` 完全一致 |
+| `True`（任一来源） | 该节点**已终止**：它确实执行过、payload 保留在上下文；所有经 `inputs` 连接的下游节点级联跳过，无逃生门 |
+| `False` / 缺省（两来源皆非真） | 该节点行为与未声明 `_stop_` 完全一致 |
 
-- 条件函数以**本节点自己的输出作为唯一位置实参**，在节点执行成功后求值。
-- 契约：`def condition(output) -> bool`。映射形式下可附带静态参数；它们在构建期以 partial 绑定，`Workflow.load()` 期间绝不执行。
+- **严格布尔**：两个来源 MUST 返回真正的 `bool`。返回值 `_stop_` 非布尔抛 `NodeOutputError`；配置级结果非布尔抛 `StopEvaluationError`。`numpy.bool_` 不是 `bool`，请自行 `bool(...)` 转换。
+- 配置级条件函数以**本节点归一化载荷作为唯一位置实参**（不是原始信封），在节点执行成功后求值。
+- 契约：`def condition(payload) -> bool`。映射形式下可附带静态参数；它们在构建期以 partial 绑定，`Workflow.load()` 期间绝不执行。
 - `_stop_` 是保留键：不进入静态参数，不传给节点 callable。
 - `_stop_` 不产生图边，不参与环检测与引用校验。
-- `_when_` 边正交：被终止节点的输出仍在上下文，任何经 `_when_` 引用它的节点照常对 `bool(output)` 求值。
-- 运行期失败（条件函数抛异常，或其结果无法 `bool()`）会抛 `StopEvaluationError` 并终止执行。
+- `_when_` 边正交且只看纯数据：被终止节点的 payload 仍在上下文，任何经 `_when_` 引用它的节点照常对 `bool(payload)` 求值——停止信号与配置级条件都不参与。
+- 日志：断路成立时通过 `con_dag` logger 记且仅记一条 `DEBUG`（含节点名与触发来源）；无停止发生时不记该类日志。
+- 选择指引：纯函数、不感知框架协议的判定写在配置级条件函数里（`def is_empty(payload) -> bool`）；需要节点内部计算出的状态时，直接在返回值中携带 `_stop_`。
 - 取舍：断路**刻意没有逃生门**。若需要对空/falsy 输出做兜底处理，请在消费者侧用 `_when_` 表达，而不要声明 `_stop_`。
 
 ## 节点契约
@@ -281,7 +324,8 @@ nodes:
 | `GraphError` | `inputs` / `_when_` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
 | `NodeExecutionError` | 执行期；携带 `node_name` 与原始异常（`__cause__`）。 |
 | `WhenEvaluationError` | `_when_` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
-| `StopEvaluationError` | `_stop_` 条件抛异常，或其结果无法 `bool()`；携带 `node_name` 与原始异常（`__cause__`）。 |
+| `NodeOutputError` | 节点返回的 `_stop_` 不是 `bool`；携带 `node_name` 与非法值。 |
+| `StopEvaluationError` | `_stop_` 条件函数抛异常，或返回非 `bool`；携带 `node_name` 与原始异常（`__cause__`）或实际返回值。 |
 
 所有异常均继承自 `ConDagError`。
 
@@ -290,7 +334,8 @@ nodes:
 - 节点按拓扑序串行执行。
 - 未声明 `_when_` 的节点执行一次；声明 `_when_` 的节点仅在条件为真时执行，每个节点至多执行一次。
 - 被跳过的节点不调用、不写入上下文，并沿 `inputs` 级联跳过；跳过不是失败，不触发 fail-fast。
-- `_stop_` 条件成立的节点为**已终止**：执行过、输出保留在上下文，但其 `inputs` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
+- `_stop_` 任一来源成立的节点为**已终止**：执行过、payload 保留在上下文，但其 `inputs` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
+- 每个节点结果都归一化为 `(payload, stop)`；`_res_`/`_stop_` 绝不泄漏到上下文、下游参数、`_when_` 或 `run()` 返回值。
 - 第一个执行异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
 - `run()` 返回 `{节点名: 结果}` 映射（被跳过的节点不在其中），或 YAML 中声明的 `outputs` 子集。
 

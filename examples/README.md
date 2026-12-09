@@ -74,3 +74,20 @@ pixi run python -c "import con_dag; print(con_dag.run('examples/stop.yaml'))"
 
 对比取舍：若希望「输出为空/不符合预期时仍走兜底逻辑」，应在消费者侧用 `_when_`；
 `_stop_` 只剪 `inputs` 边，断路下游绝对死、无逃生门。
+
+## 返回值断路示例（`_res_` + `_stop_`）
+
+`stop_from_output.yaml` 演示返回值断路与配置级断路并存：
+
+- `transform` 返回 `{"_res_": 大写文本, "_stop_": true}`（文本长度 ≥ `limit`）：自身 payload 保留，`inputs` 下游 `save` 被跳过；
+- `audit` 仅经 `_when_` 引用 `transform`、数据取自 `load`，照常执行——体现断路只剪 `inputs` 边；
+- `gate` 声明配置级 `_stop_`，其下游 `report` 被跳过。
+
+```powershell
+pixi run python -c "import con_dag; print(con_dag.run('examples/stop_from_output.yaml'))"
+# WARNING:con_dag:以下输出节点未执行（可能被跳过）: 'save', 'report'
+# {'audit': False}
+```
+
+输出信封规则：`_res_` 是载荷槽（节点值取其值）；`_stop_` 是布尔停止信号（必须 `bool`）。
+两者只在顶层识别、不进入上下文/下游参数/`_when_`/`run()` 返回值；非映射输出按原值自动承载。

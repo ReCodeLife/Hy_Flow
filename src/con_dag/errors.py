@@ -5,10 +5,16 @@
 - ``GraphError``：构图与构图期静态校验（环、引用、outputs）相关错误
 - ``NodeExecutionError``：执行期节点抛出的异常，包装后携带节点名
 - ``WhenEvaluationError``：_when_ 条件求值失败，携带引用方与被引用节点名
-- ``StopEvaluationError``：_stop_ 条件求值失败，携带断路声明节点名
+- ``NodeOutputError``：节点返回值违反输出契约（``_stop_`` 非布尔），携带节点名与非法值
+- ``StopEvaluationError``：配置级 _stop_ 条件函数调用失败或返回非布尔，携带断路声明节点名
 """
 
 from __future__ import annotations
+
+from typing import Any
+
+#: 区分"未提供"与"提供 None"的哨兵
+_UNSET = object()
 
 
 class ConDagError(Exception):
@@ -50,12 +56,42 @@ class WhenEvaluationError(ConDagError):
         )
 
 
-class StopEvaluationError(ConDagError):
-    """_stop_ 条件求值失败，携带断路声明节点名与原始异常。"""
+class NodeOutputError(ConDagError):
+    """节点返回值违反输出契约，携带节点名与非法值。
 
-    def __init__(self, node_name: str, original: BaseException) -> None:
+    目前用于返回值中的 ``_stop_`` 不是 ``bool`` 实例的情况。
+    """
+
+    def __init__(self, node_name: str, value: Any) -> None:
+        self.node_name = node_name
+        self.value = value
+        super().__init__(
+            f"节点 '{node_name}' 的返回值 '_stop_' 必须为布尔，实际为 {value!r}"
+        )
+
+
+class StopEvaluationError(ConDagError):
+    """配置级 _stop_ 条件函数调用失败，或返回非布尔。
+
+    - 调用失败：``original`` 为原始异常，``from exc`` 保留链路
+    - 返回非布尔：``result`` 为实际返回值，错误信息注明实际值
+    """
+
+    def __init__(
+        self,
+        node_name: str,
+        original: BaseException | None = None,
+        *,
+        result: Any = _UNSET,
+    ) -> None:
         self.node_name = node_name
         self.original = original
-        super().__init__(
-            f"节点 '{node_name}' 的 _stop_ 条件评估失败: {original}"
-        )
+        self.result = None if result is _UNSET else result
+        if original is not None:
+            message = f"节点 '{node_name}' 的 _stop_ 条件评估失败: {original}"
+        else:
+            message = (
+                f"节点 '{node_name}' 的 _stop_ 条件返回值必须为布尔，"
+                f"实际为 {result!r}"
+            )
+        super().__init__(message)
