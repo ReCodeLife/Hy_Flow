@@ -5,16 +5,16 @@ nodes:
     path: examples/input.txt
   transform:
     _target_: examples.example_nodes.uppercase
-    inputs:
+    _input_:
       text: load
   check:
     _target_: examples.example_nodes.is_short
     limit: 5
-    inputs:
+    _input_:
       text: transform
   save:
     _target_: examples.example_nodes.save_text
-    inputs:
+    _input_:
       text: transform
     path: examples/output_conditional.txt
     _when_: check

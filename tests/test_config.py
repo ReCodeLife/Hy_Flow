@@ -19,7 +19,7 @@ nodes:
     value: 1
   b:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: a
 """
     )
@@ -77,7 +77,7 @@ nodes:
     assert nodes_lib.Multiplier.constructed == 0
 
 
-def test_inputs_not_bound_into_partial(write_yaml):
+def test_input_not_bound_into_partial(write_yaml):
     path = write_yaml(
         """
 nodes:
@@ -87,7 +87,7 @@ nodes:
   b:
     _target_: nodes_lib.apply_strategy
     strategy: zscore
-    inputs:
+    _input_:
       values: a
 """
     )
@@ -110,7 +110,7 @@ nodes:
   b:
     _target_: nodes_lib.apply_strategy
     strategy: zscore
-    inputs:
+    _input_:
       values: a
 """
     )
@@ -130,7 +130,7 @@ nodes:
     value: 1
   c:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       dat: a
 """
     )
@@ -186,7 +186,7 @@ nodes:
   b:
     _target_: nodes_lib.collect
     foo: 2
-    inputs:
+    _input_:
       bar: a
 """
     )
@@ -224,7 +224,7 @@ nodes:
     factor: 3
   out:
     _target_: nodes_lib.apply_multiplier
-    inputs:
+    _input_:
       multiplier: m
       value: a
 """
@@ -246,11 +246,11 @@ nodes:
     value: 5
   box:
     _target_: nodes_lib.Box
-    inputs:
+    _input_:
       value: a
   out:
     _target_: nodes_lib.unwrap
-    inputs:
+    _input_:
       box: box
 """
     )
@@ -468,3 +468,188 @@ nodes:
     node = Workflow.load(path).nodes["fetch"]
 
     assert node.stop_fn is not None
+
+
+def test_require_string_form(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  prep:
+    _target_: nodes_lib.source
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: prep
+"""
+    )
+
+    node = Workflow.load(path).nodes["train"]
+
+    assert node.requires == ("prep",)
+    assert node.static_kwargs == {"value": 1}
+    assert "_require_" not in node.fn.keywords
+
+
+def test_require_list_form_preserves_order(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.identity
+    value: 2
+  train:
+    _target_: nodes_lib.identity
+    value: 3
+    _require_: [b, a]
+"""
+    )
+
+    assert Workflow.load(path).nodes["train"].requires == ("b", "a")
+
+
+def test_require_list_deduplicates_preserving_order(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.identity
+    value: 2
+  train:
+    _target_: nodes_lib.identity
+    value: 3
+    _require_: [b, a, b]
+"""
+    )
+
+    assert Workflow.load(path).nodes["train"].requires == ("b", "a")
+
+
+def test_require_empty_list_is_no_dependency(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    _require_: []
+"""
+    )
+
+    assert Workflow.load(path).nodes["train"].requires == ()
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    ["_require_: 3", "_require_: {a: b}", "_require_: [[a]]"],
+    ids=["number", "mapping", "nested-list"],
+)
+def test_require_invalid_form_raises(write_yaml, snippet):
+    path = write_yaml(
+        f"""
+nodes:
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    {snippet}
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "train" in message
+    assert "_require_" in message
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    ['_require_: ""', '_require_: [prep, ""]'],
+    ids=["empty-string", "list-with-empty-string"],
+)
+def test_require_empty_string_element_raises(write_yaml, snippet):
+    path = write_yaml(
+        f"""
+nodes:
+  prep:
+    _target_: nodes_lib.source
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    {snippet}
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "train" in message
+    assert "_require_" in message
+
+
+@pytest.mark.parametrize("snippet", ["_require_: a", "_require_: [a]"], ids=["string", "list"])
+def test_require_self_reference_raises(write_yaml, snippet):
+    path = write_yaml(
+        f"""
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+    {snippet}
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "'a'" in message
+    assert "_require_" in message
+    assert "自身" in message
+
+
+def test_require_not_part_of_signature_validation(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  prep:
+    _target_: nodes_lib.source
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    _require_: [prep]
+"""
+    )
+
+    node = Workflow.load(path).nodes["train"]
+
+    assert node.requires == ("prep",)
+    assert "_require_" not in node.static_kwargs
+
+
+def test_legacy_inputs_key_is_treated_as_static_param(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.identity
+    value: 2
+    inputs:
+      value: a
+"""
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        Workflow.load(path)
+
+    assert "inputs" in str(excinfo.value)

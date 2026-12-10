@@ -25,12 +25,13 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **One entry point**: `con_dag.run("workflow.yaml")` parses, builds, validates and executes.
 - **Layered API**: `Workflow.load(path)` builds and exposes `.graph`, `.nodes` and `.topological_order`; `Workflow.run()` executes.
 - **Automatic `_partial_` injection**: users never write Hydra-internal keys; static parameters are bound to the callable at build time and never executed early.
-- **Named dependency mapping**: `inputs: {param: upstream_node}` — explicit and stable against signature reordering.
-- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown `inputs` / `_when_` references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
+- **Named dependency mapping**: `_input_: {param: upstream_node}` — explicit and stable against signature reordering.
+- **Ordering-only dependencies with `_require_`**: `_require_: [prep]` orders execution without passing data; it is a hard dependency, so skip/terminate cascades to the current node.
+- **Build-time validation**: `_target_` presence, parameter-name typos, unsupported parameters, missing required arguments, unknown `_input_` / `_when_` / `_require_` references, name conflicts, cycles and unknown `outputs` are all reported before any node runs.
 - **Deterministic execution**: serial topological order, each node executed at most once.
 - **Fail-fast**: the first node exception aborts the run (no retries, no partial results), wrapped with the failing node name.
-- **Conditional nodes with `_when_`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `inputs` dependencies.
-- **Producer-side termination, two sources**: a node can return `_stop_: true` in its output envelope, or declare a `_stop_` condition function in YAML; either one terminates its `inputs` downstream while `_when_` references stay independent.
+- **Conditional nodes with `_when_`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `_input_` and `_require_` dependencies.
+- **Producer-side termination, two sources**: a node can return `_stop_: true` in its output envelope, or declare a `_stop_` condition function in YAML; either one terminates its `_input_` / `_require_` downstream while `_when_` references stay independent.
 - **Output envelope (`_res_` / `_stop_`)**: return `{"_res_": value, "_stop_": true}` to carry a scalar payload alongside a stop signal. Non-mapping outputs keep working unchanged.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
 - **Built-in glue operators**: `con_dag.ops` covers YAML/JSON/text IO, JSONPath queries, dict/list assembly, `argv` parsing, file output and debug echo.
@@ -91,11 +92,11 @@ nodes:
     path: input.txt
   transform:
     _target_: nodes.uppercase
-    inputs:
+    _input_:
       text: load          # pass the output of `load` as the `text` argument
   save:
     _target_: nodes.save_text
-    inputs:
+    _input_:
       text: transform
     path: output.txt      # static parameter
 
@@ -118,7 +119,7 @@ import con_dag
 
 wf = con_dag.Workflow.load("workflow.yaml")  # parse → instantiate → build → validate
 print(wf.topological_order)                  # ['load', 'transform', 'save']
-print(wf.graph)                              # networkx.DiGraph
+print(wf.graph)                              # networkx.MultiDiGraph
 print(wf.run())
 ```
 
@@ -138,27 +139,50 @@ See [examples/](examples/) for a runnable pipeline.
 | Key | Required | Description |
 |---|---|---|
 | `_target_` | yes | Dotted path to an importable Python callable (function, or class). |
-| `inputs` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
+| `_input_` | no | Mapping `parameter name → upstream node name`. The upstream result is injected as a keyword argument. |
+| `_require_` | no | Ordering-only dependency: a node name string or a list of node names. Adds graph edges without injecting data. It is a hard dependency — if a referenced node is skipped or terminated, this node is skipped too. See [Ordering-only dependencies](#ordering-only-dependencies-_require_). |
 | `_when_` | no | Upstream node name used as a runtime condition. The node runs only when that output is truthy; see [Conditional skip](#conditional-skip-_when_). |
-| `_stop_` | no | Producer-side termination condition: a callable path (string) or a mapping with `_target_` and static parameters. Called with the node's normalized payload; it MUST return `bool`; `true` terminates downstream `inputs` paths. A `_stop_: true` in the node's return value is an equivalent, higher-priority source. See [Producer-side termination](#producer-side-termination-_stop_). |
+| `_stop_` | no | Producer-side termination condition: a callable path (string) or a mapping with `_target_` and static parameters. Called with the node's normalized payload; it MUST return `bool`; `true` terminates downstream `_input_` / `_require_` paths. A `_stop_: true` in the node's return value is an equivalent, higher-priority source. See [Producer-side termination](#producer-side-termination-_stop_). |
 | *other keys* | no | Every other key is a static parameter, bound to the callable at build time. |
 
 ```yaml
 nodes:
   node_name:
     _target_: pkg.module.function
-    inputs:
+    _input_:
       parameter_name: upstream_node_name
     static_parameter: value
 ```
 
 ### Dependency semantics
 
-- An entry `parameter: upstream` creates a directed edge `upstream → current node`.
-- A `_when_: upstream` reference also creates an edge `upstream → current node` (deduplicated when the same node is already referenced through `inputs`).
+- An `_input_` entry `parameter: upstream` creates an edge `upstream → current node` with `kind="input"`.
+- A `_when_: upstream` reference creates an edge `upstream → current node` with `kind="when"`.
+- A `_require_: upstream` dependency creates an edge `upstream → current node` with `kind="require"`.
+- The graph is a `networkx.MultiDiGraph`. Edges from different sources are **parallel** (never merged); within one source (`kind`), the same upstream appears at most once — multiple `_input_` parameters pointing to the same upstream merge into a single `input` edge.
 - A `_stop_` declaration creates **no** graph edge; it is a producer-side control-flow declaration, not a dependency.
-- `inputs` is the **only** mechanism for passing data between nodes at runtime.
-- OmegaConf interpolations (`${...}`) work for reusing static configuration within the same file, but runtime values must flow through `inputs`.
+- `_input_` is the **only** mechanism for passing data between nodes at runtime. `_require_` only orders execution and passes nothing.
+- OmegaConf interpolations (`${...}`) work for reusing static configuration within the same file, but runtime values must flow through `_input_`.
+
+### Ordering-only dependencies (`_require_`)
+
+Some steps must happen before others without consuming their output — creating a directory, initializing a table, downloading assets. Declare them with `_require_` instead of faking an `_input_` parameter:
+
+```yaml
+nodes:
+  init_db:
+    _target_: nodes.init_db
+  train:
+    _target_: nodes.train
+    _require_: [init_db]   # order only: no data is injected
+```
+
+- The value is either a node name string or a list of node names; duplicates are removed with order preserved, and an empty list means no dependency.
+- Each entry adds a graph edge with `kind="require"`, participating in topological ordering and cycle detection.
+- **Hard dependency**: if any referenced node is skipped (its `_when_` is falsy or it was cascaded) or terminated (`_stop_`), the current node is cascaded-skipped — no callable invocation and no exception. This mirrors `_input_` semantics.
+- No data flows: upstream outputs are never injected into the current node, and `_require_` takes no part in signature validation.
+- Orthogonal to `_when_`: it only inspects the referenced nodes' execution state; it does not change `_when_` evaluation, and `_when_` edges are not gated by `_require_`.
+- Self reference raises `ConfigError` at parse time; an unknown reference raises `GraphError` at build time.
 
 ### Conditional skip (`_when_`)
 
@@ -170,7 +194,7 @@ Any node may declare `_when_: upstream_node`. When execution reaches the node, t
 | Executed, output falsy | current node is skipped |
 | Skipped (no output) | treated as falsy → current node is skipped |
 
-A skipped node is never called and never enters the result context. Every node that lists it in `inputs` is skipped as well (cascade). Skipping is a legal path, not a failure: it does not raise `NodeExecutionError` and does not break fail-fast.
+A skipped node is never called and never enters the result context. Every node that lists it in `_input_` or `_require_` is skipped as well (cascade). Skipping is a legal path, not a failure: it does not raise `NodeExecutionError` and does not break fail-fast.
 
 ```yaml
 nodes:
@@ -181,7 +205,7 @@ nodes:
     _when_: check          # run only when `check` returns a truthy value
   report:
     _target_: nodes.report
-    inputs:
+    _input_:
       value: train       # skipped automatically when `train` is skipped
 ```
 
@@ -206,7 +230,7 @@ def fetch():
 | Key | Meaning |
 |---|---|
 | `_res_` | payload slot: the node's value becomes this entry |
-| `_stop_` | stop signal: MUST be `bool`; `true` terminates downstream `inputs` paths |
+| `_stop_` | stop signal: MUST be `bool`; `true` terminates downstream `_input_` / `_require_` paths |
 
 Rules:
 
@@ -250,7 +274,7 @@ Evaluation order: the return-value signal is read first. If it is `true`, the no
 
 | Condition result | Behavior |
 |---|---|
-| `True` (from either source) | the node is **terminated**: it did run and its payload stays in the context; every downstream node connected through `inputs` is skipped (cascading), with no escape hatch |
+| `True` (from either source) | the node is **terminated**: it did run and its payload stays in the context; every downstream node connected through `_input_` or `_require_` is skipped (cascading), with no escape hatch |
 | `False` / absent (from both sources) | the node behaves exactly as if `_stop_` were not declared |
 
 - **Strict boolean**: both sources MUST return a real `bool`. A non-bool return-value `_stop_` raises `NodeOutputError`; a non-bool configuration result raises `StopEvaluationError`. `numpy.bool_` is not `bool` — convert with `bool(...)` on your side.
@@ -275,8 +299,8 @@ Evaluation order: the return-value signal is read first. If it is `true`, the no
 | `jsonpath(data, expr, default=<unset>)` | JSONPath single-value query (0 or 1 match). | matched value (mapping wrapped in envelope) |
 | `jsonpath_all(data, expr)` | JSONPath multi-value query. | list of all matches |
 | `pack(**kwargs)` | Build a dict from named inputs. | `{"_res_": {...}}` |
-| `merge_dicts(**dicts)` | Shallow-merge mappings in `inputs` key order; later keys win. | `{"_res_": {...}}` |
-| `concat_lists(**lists)` | Concatenate sequences in `inputs` key order. | new list |
+| `merge_dicts(**dicts)` | Shallow-merge mappings in `_input_` key order; later keys win. | `{"_res_": {...}}` |
+| `concat_lists(**lists)` | Concatenate sequences in `_input_` key order. | new list |
 | `cli_args(argv=None, typed=False, prefix=None)` | Parse `--` long options. | `{"_res_": {...}}` |
 | `save_yaml(data, path, base_dir=None)` | Write YAML as UTF-8. | resolved absolute path string |
 | `save_json(data, path, indent=2, base_dir=None)` | Write JSON with `ensure_ascii=False`. | resolved absolute path string |
@@ -303,8 +327,8 @@ Only `--` long options are parsed (`--key=value`, `--key value`, bare `--flag` �
 
 A node is any callable:
 
-- **Function node** — `_target_` points to a function. Static parameters and `inputs` are merged into one keyword-argument call.
-- **Class node** — `_target_` points to a class. Calling the node constructs an instance: static parameters and `inputs` are both passed to `__init__`. Construction is deferred to execution time, so no object is created during `Workflow.load()`.
+- **Function node** — `_target_` points to a function. Static parameters and `_input_` values are merged into one keyword-argument call.
+- **Class node** — `_target_` points to a class. Calling the node constructs an instance: static parameters and `_input_` values are both passed to `__init__`. Construction is deferred to execution time, so no object is created during `Workflow.load()`.
 
 ```python
 class Multiplier:
@@ -325,7 +349,7 @@ nodes:
     factor: 3
   out:
     _target_: nodes.apply_multiplier
-    inputs:
+    _input_:
       multiplier: m
       value: a
 ```
@@ -334,9 +358,9 @@ nodes:
 
 Before execution, `Workflow.load()` validates each node with `inspect.signature`:
 
-1. Every `inputs` parameter name must exist in the signature.
+1. Every `_input_` parameter name must exist in the signature.
 2. Every static parameter must be accepted by the signature.
-3. Every parameter without a default must be provided by `inputs` or a static parameter.
+3. Every parameter without a default must be provided by `_input_` or a static parameter.
 4. A `**kwargs` signature accepts arbitrary extra parameters.
 5. If the signature is not readable (e.g. some C extensions), validation is skipped and errors surface at call time.
 
@@ -349,7 +373,7 @@ Validation failures raise `ConfigError` with the node name.
 | `con_dag.run(yaml_path, base_dir=None) -> dict` | Convenience wrapper for `Workflow.load(yaml_path, base_dir=base_dir).run()`. |
 | `Workflow.load(yaml_path, base_dir=None) -> Workflow` | Parse, instantiate and validate; no node is executed. |
 | `Workflow.run() -> dict` | Execute in topological order; return the full context or the declared `outputs` subset. |
-| `Workflow.graph` | Built `networkx.DiGraph`. |
+| `Workflow.graph` | Built `networkx.MultiDiGraph`; every edge carries a `kind` (`input` / `when` / `require`). |
 | `Workflow.nodes` | Mapping of node name → `Node`. |
 | `Workflow.topological_order` | Node names in dependency order. |
 
@@ -357,8 +381,8 @@ Validation failures raise `ConfigError` with the node name.
 
 | Exception | Raised when |
 |---|---|
-| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, invalid `_when_` / `_stop_` declarations, static/`inputs` name conflicts. |
-| `GraphError` | Unknown `inputs` / `_when_` references, dependency cycles, unknown `outputs`. |
+| `ConfigError` | YAML loading/parsing, `_target_` resolution, instantiation, signature validation, invalid `_when_` / `_stop_` / `_require_` declarations, static/`_input_` name conflicts. |
+| `GraphError` | Unknown `_input_` / `_when_` / `_require_` references, dependency cycles, unknown `outputs`. |
 | `NodeExecutionError` | During execution; carries `node_name` and the original exception (`__cause__`). |
 | `WhenEvaluationError` | `bool(value)` on a `_when_` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
 | `NodeOutputError` | A node returned `_stop_` that is not a `bool`; carries `node_name` and the offending value. |
@@ -370,8 +394,8 @@ All exceptions inherit from `ConDagError`.
 
 - Nodes run serially in topological order.
 - A node without `_when_` runs once; a node with `_when_` runs only when its condition holds. Each node runs at most once.
-- Skipped nodes are not called and not added to the context; skips cascade to downstream `inputs` dependencies. Skipping is not a failure.
-- A node terminated by either `_stop_` source is **terminated**: it has executed and its payload remains in the context, but its `inputs` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
+- Skipped nodes are not called and not added to the context; skips cascade to downstream `_input_` and `_require_` dependencies. Skipping is not a failure.
+- A node terminated by either `_stop_` source is **terminated**: it has executed and its payload remains in the context, but its `_input_` / `_require_` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
 - Every node result is normalized to `(payload, stop)`; `_res_`/`_stop_` never leak into the context, downstream parameters, `_when_`, or `run()` results.
 - The first execution exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
 - `run()` returns a `{node_name: result}` mapping (skipped nodes absent) — or the `outputs` subset declared in YAML.
@@ -388,7 +412,7 @@ All exceptions inherit from `ConDagError`.
 ```
 YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+_partial_)──▶ callables
                                                           │
-                                             networkx DiGraph + validation
+                                             networkx MultiDiGraph + validation
                                                           │
                                           serial topological execution engine
 ```
@@ -397,7 +421,7 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
 | `graph.py` | DAG construction, static validation, topological order |
-| `engine.py` | Serial execution loop, `inputs` injection, conditional skip, producer-side termination, fail-fast |
+| `engine.py` | Serial execution loop, `_input_` injection, `_require_` gating, conditional skip, producer-side termination, fail-fast |
 | `ops.py` | Built-in glue operators (`con_dag.ops`) |
 | `errors.py` | Exception types |
 

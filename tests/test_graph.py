@@ -19,7 +19,7 @@ nodes:
     value: 2
   c:
     _target_: nodes_lib.sum2
-    inputs:
+    _input_:
       left: a
       right: b
 """
@@ -57,11 +57,11 @@ def test_cycle_detected_with_nodes_listed(write_yaml):
 nodes:
   a:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: b
   b:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: a
 """
     )
@@ -80,7 +80,7 @@ def test_unknown_input_reference_raises(write_yaml):
 nodes:
   a:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: ghost
 """
     )
@@ -104,7 +104,7 @@ nodes:
   a:
     _target_: nodes_lib.identity
     value: 2
-    inputs:
+    _input_:
       value: b
 """
     )
@@ -121,7 +121,7 @@ def test_topological_order(write_yaml):
 nodes:
   c:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: b
   a:
     _target_: nodes_lib.identity
@@ -129,7 +129,7 @@ nodes:
   b:
     _target_: nodes_lib.add_const
     k: 2
-    inputs:
+    _input_:
       value: a
 """
     )
@@ -198,7 +198,7 @@ nodes:
     assert "b" in message
 
 
-def test_when_and_inputs_same_node_single_edge(write_yaml):
+def test_when_and_input_same_node_two_parallel_edges(write_yaml):
     path = write_yaml(
         """
 nodes:
@@ -207,7 +207,7 @@ nodes:
     value: true
   train:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: check
     _when_: check
 """
@@ -215,5 +215,141 @@ nodes:
 
     wf = Workflow.load(path)
 
-    assert wf.graph.number_of_edges() == 1
+    edges = wf.graph.get_edge_data("check", "train")
+    assert set(edges) == {"input", "when"}
+    assert {data["kind"] for data in edges.values()} == {"input", "when"}
     assert wf.run()["train"] is True
+
+
+def test_edges_carry_kind_from_three_sources(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  b:
+    _target_: nodes_lib.source
+  check:
+    _target_: nodes_lib.identity
+    value: true
+  train:
+    _target_: nodes_lib.identity
+    _input_:
+      value: a
+    _when_: check
+    _require_: [b]
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.get_edge_data("a", "train")["input"]["kind"] == "input"
+    assert wf.graph.get_edge_data("check", "train")["when"]["kind"] == "when"
+    assert wf.graph.get_edge_data("b", "train")["require"]["kind"] == "require"
+
+
+def test_same_kind_same_upstream_merges_into_one_edge(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    value: 1
+  c:
+    _target_: nodes_lib.sum2
+    _input_:
+      left: a
+      right: a
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    assert wf.graph.number_of_edges() == 1
+    assert wf.graph.get_edge_data("a", "c")["input"]["kind"] == "input"
+
+
+def test_require_and_input_same_node_parallel_edges(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  prep:
+    _target_: nodes_lib.identity
+    value: 2
+  train:
+    _target_: nodes_lib.add_const
+    k: 1
+    _input_:
+      value: prep
+    _require_: [prep]
+"""
+    )
+
+    wf = Workflow.load(path)
+
+    edges = wf.graph.get_edge_data("prep", "train")
+    assert set(edges) == {"input", "require"}
+    assert {data["kind"] for data in edges.values()} == {"input", "require"}
+
+
+def test_require_unknown_reference_raises(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  train:
+    _target_: nodes_lib.identity
+    value: 1
+    _require_: [ghost]
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "train" in message
+    assert "ghost" in message
+
+
+def test_require_cycle_detected(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.source
+    _require_: [b]
+  b:
+    _target_: nodes_lib.source
+    _require_: [a]
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "a" in message
+    assert "b" in message
+
+
+def test_mixed_source_cycle_detected(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  a:
+    _target_: nodes_lib.identity
+    _input_:
+      value: b
+  b:
+    _target_: nodes_lib.source
+    _require_: [a]
+"""
+    )
+
+    with pytest.raises(GraphError) as excinfo:
+        Workflow.load(path)
+
+    message = str(excinfo.value)
+    assert "a" in message
+    assert "b" in message

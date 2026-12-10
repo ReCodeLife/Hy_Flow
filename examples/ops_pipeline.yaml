@@ -6,21 +6,21 @@ nodes:
   project:
     _target_: con_dag.ops.jsonpath
     expr: "$.project"
-    inputs:
+    _input_:
       data: config
   all_names:
     _target_: con_dag.ops.jsonpath_all
     expr: "$.users[*].name"
-    inputs:
+    _input_:
       data: config
   adults:
     _target_: con_dag.ops.jsonpath_all
     expr: "$.users[?(@.age > 18)].name"
-    inputs:
+    _input_:
       data: config
   names_twice:
     _target_: con_dag.ops.concat_lists
-    inputs:
+    _input_:
       first: all_names
       second: adults
   meta:
@@ -28,17 +28,17 @@ nodes:
     source: examples/ops_input.yaml
   report:
     _target_: con_dag.ops.pack
-    inputs:
+    _input_:
       project: project
       names: names_twice
   merged:
     _target_: con_dag.ops.merge_dicts
-    inputs:
+    _input_:
       base: report
       extra: meta
   saved:
     _target_: con_dag.ops.save_json
-    inputs:
+    _input_:
       data: merged
     path: examples/ops_output.json
 

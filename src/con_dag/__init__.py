@@ -9,7 +9,7 @@
 分层 API::
 
     wf = con_dag.Workflow.load("workflow.yaml")   # 解析 / 实例化 / 构图校验
-    wf.graph                                      # networkx DiGraph
+    wf.graph                                      # networkx MultiDiGraph
     wf.topological_order                          # 节点名序列
     result = wf.run()                             # 执行
 """
@@ -57,7 +57,7 @@ class Workflow:
     def __init__(
         self,
         nodes: dict[str, Node],
-        graph: nx.DiGraph,
+        graph: nx.MultiDiGraph,
         outputs: list[str] | None = None,
     ) -> None:
         self.nodes = nodes

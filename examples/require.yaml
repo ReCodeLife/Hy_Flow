@@ -1,0 +1,22 @@
+# 演示 _require_ 仅排序依赖：bootstrap 先写就绪标记（不向 load 传数据），
+# load 必须等 bootstrap 成功后才执行；之后走常规 _input_ 数据链。
+nodes:
+  bootstrap:
+    _target_: examples.example_nodes.save_text
+    text: ready
+    path: examples/output_require_ready.txt
+  load:
+    _target_: examples.example_nodes.load_text
+    path: examples/input.txt
+    _require_: [bootstrap]
+  transform:
+    _target_: examples.example_nodes.uppercase
+    _input_:
+      text: load
+  save:
+    _target_: examples.example_nodes.save_text
+    _input_:
+      text: transform
+    path: examples/output_require.txt
+
+outputs: [save]

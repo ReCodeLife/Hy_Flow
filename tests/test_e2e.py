@@ -14,11 +14,11 @@ nodes:
     _target_: nodes_lib.source
   b:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: a
   c:
     _target_: nodes_lib.sink
-    inputs:
+    _input_:
       value: b
 """
 
@@ -49,6 +49,6 @@ def test_layered_api_exposes_graph_and_order(write_yaml):
 
     wf = Workflow.load(path)
 
-    assert isinstance(wf.graph, nx.DiGraph)
+    assert isinstance(wf.graph, nx.MultiDiGraph)
     assert wf.topological_order == ["a", "b", "c"]
     assert wf.run()["c"] == 20

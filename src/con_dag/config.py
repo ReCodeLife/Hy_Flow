@@ -23,7 +23,7 @@ from .errors import ConfigError
 logger = logging.getLogger("con_dag")
 
 #: 节点配置中的保留键，其余键一律视为静态参数
-RESERVED_KEYS = frozenset({"_target_", "inputs", "_when_", "_stop_"})
+RESERVED_KEYS = frozenset({"_target_", "_input_", "_when_", "_stop_", "_require_"})
 
 #: 可作为关键字传入的形参种类
 _KEYWORD_KINDS = (
@@ -37,7 +37,8 @@ class Node:
     """一个已完成实例化的节点。
 
     - ``fn``：绑定了静态参数的 callable（``functools.partial``），构建期未执行
-    - ``inputs``：形参名 → 上游节点名
+    - ``inputs``：形参名 → 上游节点名（YAML 键 ``_input_``）
+    - ``requires``：无数据注入的顺序依赖（YAML 键 ``_require_``），解析为有序去重元组
     - ``static_kwargs``：节点配置中除保留键外的所有键
     - ``when``：可选的运行期条件引用（YAML 键 ``_when_``，值为上游节点名）
     - ``stop_fn``：可选的生产者侧断路条件（YAML 键 ``_stop_``），以节点输出为唯一位置实参
@@ -46,6 +47,7 @@ class Node:
     name: str
     fn: Callable[..., Any]
     inputs: dict[str, str] = field(default_factory=dict)
+    requires: tuple[str, ...] = ()
     static_kwargs: dict[str, Any] = field(default_factory=dict)
     when: str | None = None
     stop_fn: Callable[..., Any] | None = None
@@ -111,7 +113,8 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
     if not isinstance(target, str) or not target:
         raise ConfigError(f"节点 '{name}' 的 '_target_' 必须是非空字符串")
 
-    inputs = _parse_inputs(name, raw.get("inputs"))
+    inputs = _parse_inputs(name, raw.get("_input_"))
+    requires = _parse_require(name, raw.get("_require_"))
     when = _parse_when(name, raw.get("_when_"))
     stop_fn = _parse_stop(name, raw.get("_stop_"))
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
@@ -131,6 +134,7 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
         name=name,
         fn=bound,
         inputs=inputs,
+        requires=requires,
         static_kwargs=static_kwargs,
         when=when,
         stop_fn=stop_fn,
@@ -203,14 +207,47 @@ def _parse_inputs(name: str, raw_inputs: Any) -> dict[str, str]:
     if raw_inputs is None:
         return {}
     if not isinstance(raw_inputs, dict):
-        raise ConfigError(f"节点 '{name}' 的 'inputs' 必须是 形参名 → 上游节点名 的映射")
+        raise ConfigError(f"节点 '{name}' 的 '_input_' 必须是 形参名 → 上游节点名 的映射")
     for param, upstream in raw_inputs.items():
         if not isinstance(param, str) or not isinstance(upstream, str):
             raise ConfigError(
-                f"节点 '{name}' 的 'inputs' 必须是字符串到字符串的映射，"
+                f"节点 '{name}' 的 '_input_' 必须是字符串到字符串的映射，"
                 f"实际出现 {param!r}: {upstream!r}"
             )
     return dict(raw_inputs)
+
+
+def _parse_require(name: str, raw_require: Any) -> tuple[str, ...]:
+    """解析 ``_require_`` 为有序去重的上游节点名元组。
+
+    合法形式：① 非空字符串（单个上游节点名）；② 字符串列表（元素均为非空字符串）。
+    空列表等价于未声明。自引用在解析阶段直接报错。
+    """
+    if raw_require is None:
+        return ()
+
+    if isinstance(raw_require, str):
+        items = [raw_require]
+    elif isinstance(raw_require, list):
+        items = raw_require
+    else:
+        raise ConfigError(
+            f"节点 '{name}' 的 '_require_' 必须是上游节点名字符串或字符串列表，"
+            f"实际为 {raw_require!r}"
+        )
+
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ConfigError(
+                f"节点 '{name}' 的 '_require_' 元素必须是非空字符串（上游节点名），"
+                f"实际为 {item!r}"
+            )
+        if item == name:
+            raise ConfigError(f"节点 '{name}' 的 '_require_' 不能引用自身")
+        if item not in result:
+            result.append(item)
+    return tuple(result)
 
 
 def _resolve_callable(name: str, target: str) -> Callable[..., Any]:
@@ -266,7 +303,8 @@ def _validate_signature(
     """构建期签名校验；签名不可读时跳过放行。
 
     函数节点与类节点统一处理：类节点的调用即构造，``inspect.signature(cls)``
-    给出的正是 ``__init__`` 可接受的参数，静态参数与 inputs 都进入该签名。
+    给出的正是 ``__init__`` 可接受的参数，静态参数与 ``_input_`` 都进入该签名。
+    ``_require_`` 不参与校验：它既不绑定亦不注入任何数据。
     """
     sig = _signature_or_none(fn)
     if sig is None:

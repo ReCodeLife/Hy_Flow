@@ -127,7 +127,7 @@ def pack(**kwargs: Any) -> dict[str, Any]:
 
 
 def merge_dicts(**dicts: Any) -> dict[str, Any]:
-    """按 ``inputs`` 键顺序浅合并若干映射，后者覆盖同名键；零输入返回空 dict。"""
+    """按 ``_input_`` 键顺序浅合并若干映射，后者覆盖同名键；零输入返回空 dict。"""
     merged: dict[str, Any] = {}
     for key, value in dicts.items():
         if not isinstance(value, Mapping):
@@ -139,7 +139,7 @@ def merge_dicts(**dicts: Any) -> dict[str, Any]:
 
 
 def concat_lists(**lists: Any) -> list[Any]:
-    """按 ``inputs`` 键顺序拼接若干序列（排除字符串/字节串）；零输入返回空 list。"""
+    """按 ``_input_`` 键顺序拼接若干序列（排除字符串/字节串）；零输入返回空 list。"""
     result: list[Any] = []
     for key, value in lists.items():
         if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):

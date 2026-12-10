@@ -71,7 +71,7 @@ class Multiplier:
 
 
 class RequiredInit:
-    """类节点：``__init__`` 有必填参数，必须由静态参数或 inputs 提供。"""
+    """类节点：``__init__`` 有必填参数，必须由静态参数或 ``_input_`` 提供。"""
 
     def __init__(self, factor):
         self.factor = factor

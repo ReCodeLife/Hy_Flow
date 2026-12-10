@@ -303,8 +303,8 @@ packages:
   requires_python: '>=2.7,!=3.0.*,!=3.1.*,!=3.2.*,!=3.3.*,!=3.4.*,!=3.5.*,!=3.6.*'
 - pypi: ./
   name: con-dag
-  version: 0.1.1
-  sha256: 869dafa66872145fb264cc35868bae22c530504b6eaa797f919751e611813f96
+  version: 0.2.0
+  sha256: dd7a01343f622d17a73ccf111269f1cfda42360f6d209b684cc0d4edf40ab8d9
   requires_dist:
   - hydra-core>=1.3.8,<2
   - jsonpath-ng>=1.6,<2

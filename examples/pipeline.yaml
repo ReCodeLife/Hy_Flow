@@ -5,11 +5,11 @@ nodes:
     path: examples/input.txt
   transform:
     _target_: examples.example_nodes.uppercase
-    inputs:
+    _input_:
       text: load
   save:
     _target_: examples.example_nodes.save_text
-    inputs:
+    _input_:
       text: transform
     path: examples/output.txt
 

@@ -1,6 +1,6 @@
 # 演示"返回值断路"（_stop_ + _res_）与配置级断路并存。
 # transform 在文本长度 >= limit 时返回 {"_res_": 大写文本, "_stop_": true}：
-#   transform 已执行、payload 保留在结果里，其 inputs 下游 save 被级联跳过（不写文件）；
+#   transform 已执行、payload 保留在结果里，其 _input_ 下游 save 被级联跳过（不写文件）；
 #   audit 仅经 _when_ 引用 transform，payload truthy，照常执行（正交性）。
 # gate 走配置级 _stop_（is_short 限长 100，对当前输入恒成立），其下游 report 被跳过。
 nodes:
@@ -10,29 +10,29 @@ nodes:
   transform:
     _target_: examples.example_nodes.uppercase_until
     limit: 5
-    inputs:
+    _input_:
       text: load
   save:
     _target_: examples.example_nodes.save_text
-    inputs:
+    _input_:
       text: transform
     path: examples/output_stop_from_output.txt
   audit:
     _target_: examples.example_nodes.is_short
     limit: 3
-    inputs:
+    _input_:
       text: load
     _when_: transform
   gate:
     _target_: examples.example_nodes.uppercase
-    inputs:
+    _input_:
       text: load
     _stop_:
       _target_: examples.example_nodes.is_short
       limit: 100
   report:
     _target_: examples.example_nodes.save_text
-    inputs:
+    _input_:
       text: gate
     path: examples/output_stop_from_output_gate.txt
 

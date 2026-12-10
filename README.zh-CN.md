@@ -25,12 +25,13 @@ result = con_dag.run("workflow.yaml")
 - **单一入口**：`con_dag.run("workflow.yaml")` 完成解析、构建、校验与执行。
 - **分层 API**：`Workflow.load(path)` 完成构建并暴露 `.graph`、`.nodes`、`.topological_order`；`Workflow.run()` 执行。
 - **自动注入 `_partial_`**：用户永远不需要书写 Hydra 内部键；静态参数在构建期绑定到 callable，绝不提前执行。
-- **命名依赖映射**：`inputs: {形参名: 上游节点名}`，语义显式，上游签名重排不影响下游。
-- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的 `inputs` / `_when_` 节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
+- **命名依赖映射**：`_input_: {形参名: 上游节点名}`，语义显式，上游签名重排不影响下游。
+- **仅排序依赖 `_require_`**：`_require_: [prep]` 只排序、不传数据；它是硬依赖，上游被跳过或断路时当前节点级联跳过。
+- **构建期校验**：`_target_` 缺失、形参名拼错、签名不接受的参数、必填参数缺失、引用不存在的 `_input_` / `_when_` / `_require_` 节点、同名冲突、依赖环、未知 `outputs`，全部在任何节点执行前报错。
 - **确定性执行**：按拓扑序串行执行，每个节点至多执行一次。
 - **fail-fast**：任一节点抛异常立即终止（无重试、无部分结果），异常携带出错节点名。
-- **`_when_` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `inputs` 级联到所有下游。
-- **`_stop_` 生产者侧断路，双源并存**：节点可在返回值中携带 `_stop_: true`，也可在 YAML 中声明 `_stop_` 条件函数；任一成立即终止其 `inputs` 下游，而 `_when_` 引用不受影响。
+- **`_when_` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `_input_` 与 `_require_` 级联到所有下游。
+- **`_stop_` 生产者侧断路，双源并存**：节点可在返回值中携带 `_stop_: true`，也可在 YAML 中声明 `_stop_` 条件函数；任一成立即终止其 `_input_` / `_require_` 下游，而 `_when_` 引用不受影响。
 - **输出信封（`_res_` / `_stop_`）**：返回 `{"_res_": 值, "_stop_": true}` 即可让标量结果与停止信号并存；非映射输出保持原有行为不变。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
 - **内置胶水算子**：`con_dag.ops` 覆盖 YAML/JSON/文本读写、JSONPath 查询、dict/list 组装、`argv` 解析、文件落盘与调试打点。
@@ -91,11 +92,11 @@ nodes:
     path: input.txt
   transform:
     _target_: nodes.uppercase
-    inputs:
+    _input_:
       text: load          # 把 load 的输出作为 text 实参传入
   save:
     _target_: nodes.save_text
-    inputs:
+    _input_:
       text: transform
     path: output.txt      # 静态参数
 
@@ -118,7 +119,7 @@ import con_dag
 
 wf = con_dag.Workflow.load("workflow.yaml")  # 解析 → 实例化 → 构图 → 校验
 print(wf.topological_order)                  # ['load', 'transform', 'save']
-print(wf.graph)                              # networkx.DiGraph
+print(wf.graph)                              # networkx.MultiDiGraph
 print(wf.run())
 ```
 
@@ -138,27 +139,50 @@ print(wf.run())
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `_target_` | 是 | 指向可导入 Python callable（函数或类）的点分路径。 |
-| `inputs` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
+| `_input_` | 否 | `形参名 → 上游节点名` 映射，上游结果作为关键字实参注入。 |
+| `_require_` | 否 | 仅排序依赖：上游节点名字符串或字符串列表。只建边、不注入数据；属硬依赖——被引用节点被跳过或断路时，当前节点级联跳过。见[仅排序依赖](#仅排序依赖-_require_)。 |
 | `_when_` | 否 | 上游节点名，作为运行期条件。仅当该节点输出为 truthy 时执行当前节点，见[条件跳过](#条件跳过-_when_)。 |
-| `_stop_` | 否 | 生产者侧断路条件：条件函数路径（字符串）或含 `_target_` 与静态参数的映射。以本节点归一化载荷为唯一位置实参调用；MUST 返回 `bool`；`true` 时终止其 `inputs` 下游。节点返回值中的 `_stop_: true` 是等价且优先级更高的另一来源，见[生产者侧断路](#生产者侧断路-_stop_)。 |
+| `_stop_` | 否 | 生产者侧断路条件：条件函数路径（字符串）或含 `_target_` 与静态参数的映射。以本节点归一化载荷为唯一位置实参调用；MUST 返回 `bool`；`true` 时终止其 `_input_` / `_require_` 下游。节点返回值中的 `_stop_: true` 是等价且优先级更高的另一来源，见[生产者侧断路](#生产者侧断路-_stop_)。 |
 | *其余字段* | 否 | 全部作为静态参数，在构建期绑定到 callable。 |
 
 ```yaml
 nodes:
   node_name:
     _target_: pkg.module.function
-    inputs:
+    _input_:
       parameter_name: upstream_node_name
     static_parameter: value
 ```
 
 ### 依赖语义
 
-- 一条 `形参: 上游节点` 记录生成一条有向边 `上游 → 当前节点`。
-- 一条 `_when_: 上游节点` 引用同样生成有向边 `上游 → 当前节点`（与 `inputs` 引用同一节点时边自动去重）。
+- 一条 `_input_` 记录 `形参: 上游节点` 生成一条边 `上游 → 当前节点`，`kind="input"`。
+- 一条 `_when_: 上游节点` 引用生成一条边 `上游 → 当前节点`，`kind="when"`。
+- 一条 `_require_: 上游节点` 依赖生成一条边 `上游 → 当前节点`，`kind="require"`。
+- 图对象为 `networkx.MultiDiGraph`。不同来源的边是**平行边**（绝不合并）；同一来源（同一 `kind`）下同一上游至多一条边——`_input_` 中多个形参指向同一上游时合并为一条 `input` 边。
 - `_stop_` 声明**不生成任何图边**：它是生产者侧控制流声明，不是依赖。
-- `inputs` 是节点间**唯一**的运行时数据传递方式。
-- OmegaConf 插值（`${...}`）可用于同文件静态配置复用，但运行时值必须通过 `inputs` 流动。
+- `_input_` 是节点间**唯一**的运行时数据传递方式；`_require_` 只排序、不传数据。
+- OmegaConf 插值（`${...}`）可用于同文件静态配置复用，但运行时值必须通过 `_input_` 流动。
+
+### 仅排序依赖（`_require_`）
+
+有些步骤必须先完成、但无需消费其输出——建目录、建表、下载资产。这类依赖用 `_require_` 声明，而不必伪造一个 `_input_` 形参：
+
+```yaml
+nodes:
+  init_db:
+    _target_: nodes.init_db
+  train:
+    _target_: nodes.train
+    _require_: [init_db]   # 只排序：不注入任何数据
+```
+
+- 值可以是单个节点名字符串或字符串列表；重复项保序去重，空列表等价于未声明。
+- 每条依赖生成一条 `kind="require"` 的图边，参与拓扑排序与环检测。
+- **硬依赖**：任一被引用节点被跳过（`_when_` 为假或级联跳过）或断路（`_stop_`）时，当前节点级联跳过——不调用 callable、不抛异常，与 `_input_` 的级联语义一致。
+- 不传数据：上游输出绝不注入当前节点，`_require_` 也不参与签名校验。
+- 与 `_when_` 正交：只看依赖节点的执行状态，不改变 `_when_` 求值，`_when_` 边也不因 `_require_` 门控而级联。
+- 自引用在解析期抛 `ConfigError`；引用不存在的节点在构图期抛 `GraphError`。
 
 ### 条件跳过（`_when_`）
 
@@ -170,7 +194,7 @@ nodes:
 | 已执行且输出 falsy | 当前节点跳过 |
 | 已被跳过（无输出） | 视为 falsy → 当前节点跳过 |
 
-被跳过的节点不会被调用、不会写入结果上下文；所有在 `inputs` 中依赖它的节点也会被跳过（级联）。跳过是合法路径而非失败：不抛 `NodeExecutionError`，也不破坏 fail-fast。
+被跳过的节点不会被调用、不会写入结果上下文；所有在 `_input_` 或 `_require_` 中依赖它的节点也会被跳过（级联）。跳过是合法路径而非失败：不抛 `NodeExecutionError`，也不破坏 fail-fast。
 
 ```yaml
 nodes:
@@ -181,7 +205,7 @@ nodes:
     _when_: check          # 仅当 check 返回 truthy 时执行
   report:
     _target_: nodes.report
-    inputs:
+    _input_:
       value: train       # train 被跳过时自动级联跳过
 ```
 
@@ -206,7 +230,7 @@ def fetch():
 | 键 | 含义 |
 |---|---|
 | `_res_` | 载荷槽：节点值即该键的值 |
-| `_stop_` | 停止信号：MUST 为 `bool`；`true` 时终止其 `inputs` 下游 |
+| `_stop_` | 停止信号：MUST 为 `bool`；`true` 时终止其 `_input_` / `_require_` 下游 |
 
 规则：
 
@@ -250,7 +274,7 @@ def fetch():
 
 | 条件结果 | 行为 |
 |---|---|
-| `True`（任一来源） | 该节点**已终止**：它确实执行过、payload 保留在上下文；所有经 `inputs` 连接的下游节点级联跳过，无逃生门 |
+| `True`（任一来源） | 该节点**已终止**：它确实执行过、payload 保留在上下文；所有经 `_input_` 或 `_require_` 连接的下游节点级联跳过，无逃生门 |
 | `False` / 缺省（两来源皆非真） | 该节点行为与未声明 `_stop_` 完全一致 |
 
 - **严格布尔**：两个来源 MUST 返回真正的 `bool`。返回值 `_stop_` 非布尔抛 `NodeOutputError`；配置级结果非布尔抛 `StopEvaluationError`。`numpy.bool_` 不是 `bool`，请自行 `bool(...)` 转换。
@@ -275,8 +299,8 @@ def fetch():
 | `jsonpath(data, expr, default=<未提供>)` | JSONPath 单值查询（0 或 1 个匹配）。 | 匹配值（映射套信封） |
 | `jsonpath_all(data, expr)` | JSONPath 多值查询。 | 全部匹配值列表 |
 | `pack(**kwargs)` | 把命名输入打包为 dict。 | `{"_res_": {...}}` |
-| `merge_dicts(**dicts)` | 按 `inputs` 键顺序浅合并映射，后者覆盖同名键。 | `{"_res_": {...}}` |
-| `concat_lists(**lists)` | 按 `inputs` 键顺序拼接序列。 | 新 list |
+| `merge_dicts(**dicts)` | 按 `_input_` 键顺序浅合并映射，后者覆盖同名键。 | `{"_res_": {...}}` |
+| `concat_lists(**lists)` | 按 `_input_` 键顺序拼接序列。 | 新 list |
 | `cli_args(argv=None, typed=False, prefix=None)` | 解析 `--` 长选项。 | `{"_res_": {...}}` |
 | `save_yaml(data, path, base_dir=None)` | 以 UTF-8 写入 YAML。 | 解析后的绝对路径字符串 |
 | `save_json(data, path, indent=2, base_dir=None)` | 以 `ensure_ascii=False` 写入 JSON。 | 解析后的绝对路径字符串 |
@@ -303,8 +327,8 @@ def fetch():
 
 节点可以是任意 callable：
 
-- **函数节点**——`_target_` 指向函数。静态参数与 `inputs` 合并为一次关键字调用。
-- **类节点**——`_target_` 指向类。调用节点即构造实例：静态参数与 `inputs` 都传给 `__init__`。构造被推迟到执行期，`Workflow.load()` 期间不会创建任何对象。
+- **函数节点**——`_target_` 指向函数。静态参数与 `_input_` 合并为一次关键字调用。
+- **类节点**——`_target_` 指向类。调用节点即构造实例：静态参数与 `_input_` 都传给 `__init__`。构造被推迟到执行期，`Workflow.load()` 期间不会创建任何对象。
 
 ```python
 class Multiplier:
@@ -325,7 +349,7 @@ nodes:
     factor: 3
   out:
     _target_: nodes.apply_multiplier
-    inputs:
+    _input_:
       multiplier: m
       value: a
 ```
@@ -334,9 +358,9 @@ nodes:
 
 执行前，`Workflow.load()` 会用 `inspect.signature` 校验每个节点：
 
-1. `inputs` 的每个形参名必须存在于签名中。
+1. `_input_` 的每个形参名必须存在于签名中。
 2. 每个静态参数必须被签名接受。
-3. 无默认值的参数必须由 `inputs` 或静态参数提供。
+3. 无默认值的参数必须由 `_input_` 或静态参数提供。
 4. 签名含 `**kwargs` 时，任意多余参数放行。
 5. 签名不可读（如部分 C 扩展）时跳过校验，错误在执行期自然暴露。
 
@@ -349,7 +373,7 @@ nodes:
 | `con_dag.run(yaml_path, base_dir=None) -> dict` | `Workflow.load(yaml_path, base_dir=base_dir).run()` 的便捷封装。 |
 | `Workflow.load(yaml_path, base_dir=None) -> Workflow` | 解析、实例化并校验，不执行任何节点。 |
 | `Workflow.run() -> dict` | 按拓扑序执行，返回全量上下文或 `outputs` 声明的子集。 |
-| `Workflow.graph` | 构建完成的 `networkx.DiGraph`。 |
+| `Workflow.graph` | 构建完成的 `networkx.MultiDiGraph`；每条边携带 `kind`（`input` / `when` / `require`）。 |
 | `Workflow.nodes` | 节点名 → `Node` 的映射。 |
 | `Workflow.topological_order` | 满足依赖约束的节点名序列。 |
 
@@ -357,8 +381,8 @@ nodes:
 
 | 异常 | 触发场景 |
 |---|---|
-| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、非法 `_when_` / `_stop_` 声明、静态参数与 `inputs` 同名冲突。 |
-| `GraphError` | `inputs` / `_when_` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
+| `ConfigError` | YAML 加载/解析、`_target_` 解析、实例化、签名校验、非法 `_when_` / `_stop_` / `_require_` 声明、静态参数与 `_input_` 同名冲突。 |
+| `GraphError` | `_input_` / `_when_` / `_require_` 引用未知节点、依赖环、`outputs` 引用未知节点。 |
 | `NodeExecutionError` | 执行期；携带 `node_name` 与原始异常（`__cause__`）。 |
 | `WhenEvaluationError` | `_when_` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
 | `NodeOutputError` | 节点返回的 `_stop_` 不是 `bool`；携带 `node_name` 与非法值。 |
@@ -370,8 +394,8 @@ nodes:
 
 - 节点按拓扑序串行执行。
 - 未声明 `_when_` 的节点执行一次；声明 `_when_` 的节点仅在条件为真时执行，每个节点至多执行一次。
-- 被跳过的节点不调用、不写入上下文，并沿 `inputs` 级联跳过；跳过不是失败，不触发 fail-fast。
-- `_stop_` 任一来源成立的节点为**已终止**：执行过、payload 保留在上下文，但其 `inputs` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
+- 被跳过的节点不调用、不写入上下文，并沿 `_input_` 与 `_require_` 级联跳过；跳过不是失败，不触发 fail-fast。
+- `_stop_` 任一来源成立的节点为**已终止**：执行过、payload 保留在上下文，但其 `_input_` / `_require_` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
 - 每个节点结果都归一化为 `(payload, stop)`；`_res_`/`_stop_` 绝不泄漏到上下文、下游参数、`_when_` 或 `run()` 返回值。
 - 第一个执行异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
 - `run()` 返回 `{节点名: 结果}` 映射（被跳过的节点不在其中），或 YAML 中声明的 `outputs` 子集。
@@ -388,7 +412,7 @@ nodes:
 ```
 YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+_partial_)──▶ callable
                                                           │
-                                                networkx DiGraph + 构图校验
+                                                networkx MultiDiGraph + 构图校验
                                                           │
                                                   串行拓扑序执行引擎
 ```
@@ -397,7 +421,7 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
-| `engine.py` | 串行执行循环、`inputs` 注入、条件跳过、生产者侧断路、fail-fast |
+| `engine.py` | 串行执行循环、`_input_` 注入、`_require_` 门控、条件跳过、生产者侧断路、fail-fast |
 | `ops.py` | 内置胶水算子（`con_dag.ops`） |
 | `errors.py` | 异常类型 |
 

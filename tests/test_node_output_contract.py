@@ -2,7 +2,7 @@
 
 覆盖：返回值信封归一化、``_res_`` 载荷槽、``_stop_`` 布尔信号、非映射自动承载、
 多余键 WARNING、原对象不变、``NodeOutputError``、双源 OR 与短路、严格布尔、
-以及 ``inputs`` / ``_when_`` / ``outputs`` 只看纯数据载荷的回归。
+以及 ``_input_`` / ``_when_`` / ``outputs`` 只看纯数据载荷的回归。
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def test_normalize_nonbool_stop_precedes_extra_keys_warning(caplog):
 # 2.5 双源断路与严格布尔
 # --------------------------------------------------------------------------- #
 
-def test_return_stop_terminates_inputs_downstream(write_yaml):
+def test_return_stop_terminates_input_downstream(write_yaml):
     path = write_yaml(
         """
 nodes:
@@ -156,11 +156,11 @@ nodes:
     stop: true
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
   report:
     _target_: nodes_lib.never
-    inputs:
+    _input_:
       value: clean
 """
     )
@@ -182,7 +182,7 @@ nodes:
     stop: false
   clean:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -219,7 +219,7 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -240,7 +240,7 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -261,7 +261,7 @@ nodes:
     _stop_: nodes_lib.tracked_stop
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -320,7 +320,7 @@ nodes:
     _target_: nodes_lib.emit_nonbool_stop_string
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -344,7 +344,7 @@ nodes:
     stop: true
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -387,7 +387,7 @@ nodes:
 # 3.x 纯数据消费者回归
 # --------------------------------------------------------------------------- #
 
-def test_inputs_receive_unwrapped_res_payload(write_yaml):
+def test_input_receives_unwrapped_res_payload(write_yaml):
     path = write_yaml(
         """
 nodes:
@@ -396,7 +396,7 @@ nodes:
     value: 10
   down:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: up
 """
     )
@@ -416,7 +416,7 @@ nodes:
     stop: false
   down:
     _target_: nodes_lib.identity
-    inputs:
+    _input_:
       value: up
 """
     )
@@ -504,7 +504,7 @@ nodes:
     _target_: nodes_lib.emit_stop_only
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 outputs: [clean]
 """
@@ -533,13 +533,13 @@ nodes:
     stop: true
   b1:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: fetch
   b2:
     _target_: nodes_lib.source
   merge:
     _target_: nodes_lib.sum2
-    inputs:
+    _input_:
       left: b1
       right: b2
 """

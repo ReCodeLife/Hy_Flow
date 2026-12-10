@@ -3,7 +3,7 @@ authors = ["ReCodeLife <48639311+ReCodeLife@users.noreply.github.com>"]
 channels = ["conda-forge"]
 name = "con_dag"
 platforms = ["win-64", "linux-64"]
-version = "0.1.1"
+version = "0.2.0"
 
 [pypi-options]
 index-url = "https://mirror.nju.edu.cn/pypi/web/simple"

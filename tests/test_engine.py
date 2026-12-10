@@ -23,11 +23,11 @@ nodes:
     _target_: nodes_lib.source
   b:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: a
   c:
     _target_: nodes_lib.sink
-    inputs:
+    _input_:
       value: b
 """
     )
@@ -50,7 +50,7 @@ nodes:
     value: 4
   c:
     _target_: nodes_lib.sum2
-    inputs:
+    _input_:
       left: a
       right: b
 """
@@ -71,7 +71,7 @@ nodes:
   b:
     _target_: nodes_lib.apply_strategy
     strategy: zscore
-    inputs:
+    _input_:
       values: a
 """
     )
@@ -89,11 +89,11 @@ nodes:
     _target_: nodes_lib.source
   b:
     _target_: nodes_lib.fail
-    inputs:
+    _input_:
       value: a
   c:
     _target_: nodes_lib.never
-    inputs:
+    _input_:
       value: b
 """
     )
@@ -200,12 +200,12 @@ nodes:
     value: false
   train:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: check
     _when_: check
   report:
     _target_: nodes_lib.sink
-    inputs:
+    _input_:
       value: train
 """
     )
@@ -230,7 +230,7 @@ nodes:
     _when_: check
   report:
     _target_: nodes_lib.sink
-    inputs:
+    _input_:
       value: train
 """
     )
@@ -371,7 +371,7 @@ nodes:
     value: true
   bad:
     _target_: nodes_lib.fail
-    inputs:
+    _input_:
       value: check
     _when_: check
 """
@@ -383,7 +383,7 @@ nodes:
     assert excinfo.value.node_name == "bad"
 
 
-def test_stop_terminates_inputs_downstream_but_keeps_own_output(write_yaml):
+def test_stop_terminates_input_downstream_but_keeps_own_output(write_yaml):
     path = write_yaml(
         """
 nodes:
@@ -393,11 +393,11 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
   report:
     _target_: nodes_lib.never
-    inputs:
+    _input_:
       value: clean
 """
     )
@@ -419,7 +419,7 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -441,7 +441,7 @@ nodes:
       threshold: 5
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
   audit:
     _target_: nodes_lib.tracked
@@ -468,7 +468,7 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 outputs: [clean]
 """
@@ -533,7 +533,7 @@ nodes:
     _stop_: nodes_lib.is_falsy
   clean:
     _target_: nodes_lib.tracked
-    inputs:
+    _input_:
       value: fetch
 """
     )
@@ -560,13 +560,13 @@ nodes:
     _stop_: nodes_lib.is_falsy
   b1:
     _target_: nodes_lib.middle
-    inputs:
+    _input_:
       value: fetch
   b2:
     _target_: nodes_lib.source
   merge:
     _target_: nodes_lib.sum2
-    inputs:
+    _input_:
       left: b1
       right: b2
 """
@@ -576,3 +576,171 @@ nodes:
 
     assert result == {"fetch": 0, "b2": 1}
     assert nodes_lib.EXEC_ORDER == ["a"]
+
+
+def test_require_dependency_executes_current_node(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  init_db:
+    _target_: nodes_lib.source
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: [init_db]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result == {"init_db": 1, "train": 1}
+    assert nodes_lib.CALLS == ["tracked"]
+
+
+def test_require_dependency_skipped_cascades(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  gate:
+    _target_: nodes_lib.identity
+    value: false
+  init_db:
+    _target_: nodes_lib.identity
+    value: true
+    _when_: gate
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: [init_db]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert "init_db" not in result
+    assert "train" not in result
+    assert nodes_lib.CALLS == []
+
+
+def test_require_dependency_terminated_cascades(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  init_db:
+    _target_: nodes_lib.identity
+    value: 0
+    _stop_: nodes_lib.is_falsy
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: [init_db]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result == {"init_db": 0}
+    assert nodes_lib.CALLS == []
+
+
+def test_require_multiple_dependencies_any_blocked_skips(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  gate:
+    _target_: nodes_lib.identity
+    value: false
+  a:
+    _target_: nodes_lib.source
+  b:
+    _target_: nodes_lib.identity
+    value: true
+    _when_: gate
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: [a, b]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert "b" not in result
+    assert "train" not in result
+    assert nodes_lib.CALLS == []
+
+
+def test_require_is_orthogonal_to_when(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  gate:
+    _target_: nodes_lib.identity
+    value: false
+  init_db:
+    _target_: nodes_lib.identity
+    value: true
+    _when_: gate
+  check:
+    _target_: nodes_lib.identity
+    value: true
+  audit:
+    _target_: nodes_lib.tracked
+    value: 9
+    _when_: check
+    _require_: [init_db]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert "audit" not in result
+    assert "check" in result
+    assert nodes_lib.CALLS == []
+
+
+def test_require_injects_no_data(write_yaml):
+    path = write_yaml(
+        """
+nodes:
+  init_db:
+    _target_: nodes_lib.identity
+    value: {dsn: postgres://localhost}
+  train:
+    _target_: nodes_lib.collect
+    _require_: [init_db]
+"""
+    )
+
+    result = Workflow.load(path).run()
+
+    assert result["train"] == {}
+
+
+def test_require_blocked_emits_debug_log(write_yaml, caplog):
+    path = write_yaml(
+        """
+nodes:
+  gate:
+    _target_: nodes_lib.identity
+    value: false
+  init_db:
+    _target_: nodes_lib.identity
+    value: true
+    _when_: gate
+  train:
+    _target_: nodes_lib.tracked
+    value: 1
+    _require_: [init_db]
+"""
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="con_dag"):
+        Workflow.load(path).run()
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "con_dag" and record.levelno == logging.DEBUG
+    ]
+    assert any("train" in message and "init_db" in message for message in messages)
