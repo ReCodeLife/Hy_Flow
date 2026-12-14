@@ -125,6 +125,47 @@ print(wf.run())
 
 可直接运行的示例见 [examples/](examples/)。
 
+## 结构图导出
+
+`Workflow.to_mermaid()` 把校验后的图导出为确定性的 mermaid `flowchart` 文本——零额外依赖，可直接入库、做 diff、贴进 PR：
+
+```python
+import con_dag
+
+wf = con_dag.Workflow.load("workflow.yaml")
+print(wf.to_mermaid())                  # mermaid 文本
+print(wf.to_mermaid(direction="LR"))    # 横向布局，大图更易读
+```
+
+节点标签显示「节点名 + `_target_` 短名」：短名默认取最后一段；多个节点短名相同时，冲突组整体升级为末两段，仍冲突则退回完整路径。YAML 中声明了 `_stop_` 的节点带 ` [stop]` 标记——该标记只反映配置声明，节点运行时返回的 `_stop_: true` 无法从静态文本预知。`outputs` 声明的节点使用更粗的描边。
+
+边上**不写任何文字**，边类型只由颜色区分：
+
+| 边类型 | 声明来源 | 颜色 |
+|---|---|---|
+| `input` | `_input_` | `#3b82f6`（蓝） |
+| `when` | `_when_` | `#f59e0b`（橙） |
+| `require` | `_require_` | `#94a3b8`（灰） |
+
+`Workflow.export_diagram(path)` 写入文本，并按后缀选择后端：
+
+| 后缀 | 行为 |
+|---|---|
+| `.mmd` / `.mermaid` | UTF-8 纯文本，无需额外依赖。 |
+| `.svg` / `.png` / `.jpg` / `.jpeg` / `.pdf` | 经可选依赖 `mermaidx` 渲染。 |
+
+```bash
+pip install "con_dag[viz]"   # 可选渲染器
+```
+
+```python
+wf.export_diagram("dag.mmd")                 # 纯文本
+wf.export_diagram("dag.svg", theme="dark")   # 渲染，需要 con_dag[viz]
+wf.export_diagram("dag.png", scale=2.0)      # 栅格放大：仅 .png / .jpg / .jpeg
+```
+
+未知后缀与无后缀抛 `ConfigError`；未安装 `mermaidx` 时渲染后缀抛 `VizDependencyError`，而 `.mmd` 仍可正常导出。返回值为解析后的绝对路径字符串，父目录不存在时不会隐式创建。模块函数 `con_dag.viz.to_mermaid(wf)` 与 `con_dag.viz.render_diagram(source, path)` 暴露同样的两步。
+
 ## YAML 参考
 
 ### 顶层字段
@@ -376,6 +417,8 @@ nodes:
 | `Workflow.graph` | 构建完成的 `networkx.MultiDiGraph`；每条边携带 `kind`（`input` / `when` / `require`）。 |
 | `Workflow.nodes` | 节点名 → `Node` 的映射。 |
 | `Workflow.topological_order` | 满足依赖约束的节点名序列。 |
+| `Workflow.to_mermaid(direction="TD") -> str` | 把校验后的图导出为 mermaid `flowchart` 文本。 |
+| `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | 导出结构图；`.mmd` 为纯文本，渲染后缀需要 `con_dag[viz]`。返回解析后的绝对路径。 |
 
 ## 错误模型
 
@@ -387,6 +430,7 @@ nodes:
 | `WhenEvaluationError` | `_when_` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
 | `NodeOutputError` | 节点返回的 `_stop_` 不是 `bool`；携带 `node_name` 与非法值。 |
 | `StopEvaluationError` | `_stop_` 条件函数抛异常，或返回非 `bool`；携带 `node_name` 与原始异常（`__cause__`）或实际返回值。 |
+| `VizDependencyError` | 请求渲染后缀但未安装可选依赖 `mermaidx`；请安装 `con_dag[viz]`。 |
 
 所有异常均继承自 `ConDagError`。
 
@@ -423,6 +467,7 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
 | `engine.py` | 串行执行循环、`_input_` 注入、`_require_` 门控、条件跳过、生产者侧断路、fail-fast |
 | `ops.py` | 内置胶水算子（`con_dag.ops`） |
+| `viz.py` | mermaid 文本生成与可选结构图渲染 |
 | `errors.py` | 异常类型 |
 
 库刻意不使用 Hydra 的全局 `compose`/`initialize` API，而是采用 `OmegaConf.load` + `hydra.utils.instantiate`，因此可以嵌入到已经使用 Hydra 的应用中而不产生全局状态冲突。

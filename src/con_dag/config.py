@@ -37,6 +37,7 @@ class Node:
     """一个已完成实例化的节点。
 
     - ``fn``：绑定了静态参数的 callable（``functools.partial``），构建期未执行
+    - ``target``：已校验的 ``_target_`` 原始字符串（结构图导出用于生成标签）
     - ``inputs``：形参名 → 上游节点名（YAML 键 ``_input_``）
     - ``requires``：无数据注入的顺序依赖（YAML 键 ``_require_``），解析为有序去重元组
     - ``static_kwargs``：节点配置中除保留键外的所有键
@@ -46,6 +47,7 @@ class Node:
 
     name: str
     fn: Callable[..., Any]
+    target: str
     inputs: dict[str, str] = field(default_factory=dict)
     requires: tuple[str, ...] = ()
     static_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -133,6 +135,7 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
     return Node(
         name=name,
         fn=bound,
+        target=target,
         inputs=inputs,
         requires=requires,
         static_kwargs=static_kwargs,

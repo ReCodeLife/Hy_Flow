@@ -133,3 +133,13 @@ pixi run python -c "import con_dag; print(con_dag.run('examples/ops_pipeline.yam
 - 文件路径的相对基准由 `Workflow.load(..., base_dir=...)` / `con_dag.run(..., base_dir=...)` 决定，
   默认是执行时的当前工作目录；
 - 算子返回映射时统一使用 `{"_res_": ...}` 信封，非映射结果直出。
+
+## 结构图导出
+
+`export_diagram.py` 把 `pipeline.yaml` 导出为 mermaid 文本；安装 `[viz]` 后同时生成 SVG：
+
+```powershell
+pixi run -e viz python -m examples.export_diagram
+```
+
+产物 `examples/pipeline.mmd` 与 `examples/pipeline.svg` 已被 `.gitignore` 忽略。

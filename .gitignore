@@ -17,3 +17,7 @@ src/*.egg-info/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# example diagram exports
+examples/*.mmd
+examples/*.svg

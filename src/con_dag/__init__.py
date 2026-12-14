@@ -12,6 +12,12 @@
     wf.graph                                      # networkx MultiDiGraph
     wf.topological_order                          # 节点名序列
     result = wf.run()                             # 执行
+
+结构图导出::
+
+    wf.to_mermaid()                               # mermaid 文本（零依赖）
+    wf.export_diagram("dag.mmd")                  # 纯文本落盘
+    wf.export_diagram("dag.svg")                  # 需要 con_dag[viz]
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from pathlib import Path
 
 import networkx as nx
 
+from . import viz
 from .config import Node, load_workflow
 from .engine import execute
 from .errors import (
@@ -29,6 +36,7 @@ from .errors import (
     NodeExecutionError,
     NodeOutputError,
     StopEvaluationError,
+    VizDependencyError,
     WhenEvaluationError,
 )
 from .graph import build_graph, topological_order, validate_graph
@@ -36,6 +44,7 @@ from .graph import build_graph, topological_order, validate_graph
 __all__ = [
     "Workflow",
     "run",
+    "viz",
     "Node",
     "ConDagError",
     "ConfigError",
@@ -43,6 +52,7 @@ __all__ = [
     "NodeExecutionError",
     "NodeOutputError",
     "StopEvaluationError",
+    "VizDependencyError",
     "WhenEvaluationError",
 ]
 
@@ -88,6 +98,21 @@ class Workflow:
     def run(self) -> dict:
         """按拓扑序执行全部节点，返回结果上下文（或 outputs 声明的子集）。"""
         return execute(self.nodes, self.graph, self.outputs)
+
+    def to_mermaid(self, direction: str = "TD") -> str:
+        """导出结构图 mermaid 文本，零新增运行时依赖。"""
+        return viz.to_mermaid(self, direction=direction)
+
+    def export_diagram(
+        self,
+        path: str | Path,
+        direction: str = "TD",
+        theme: str | None = None,
+        scale: float | None = None,
+    ) -> str:
+        """导出结构图并按 ``path`` 后缀落盘，返回解析后的绝对路径字符串。"""
+        source = self.to_mermaid(direction=direction)
+        return viz.render_diagram(source, path, theme=theme, scale=scale)
 
 
 def run(yaml_path: str | Path, base_dir: str | Path | None = None) -> dict:

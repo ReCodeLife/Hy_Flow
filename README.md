@@ -125,6 +125,47 @@ print(wf.run())
 
 See [examples/](examples/) for a runnable pipeline.
 
+## Diagram export
+
+`Workflow.to_mermaid()` renders the validated graph as deterministic mermaid `flowchart` text — no extra dependency, safe to commit, diff and paste into a PR:
+
+```python
+import con_dag
+
+wf = con_dag.Workflow.load("workflow.yaml")
+print(wf.to_mermaid())                  # mermaid text
+print(wf.to_mermaid(direction="LR"))    # horizontal layout, easier to read for large graphs
+```
+
+Node labels show the node name plus a short form of `_target_`: the last dotted segment by default; when several nodes share that segment, the whole conflicting group is upgraded to the last two segments, and to the full path if it still collides. Nodes that declare `_stop_` in YAML carry a ` [stop]` marker — the marker reflects the configuration only, a runtime `_stop_: true` returned by a node cannot be known from static text. Nodes listed in `outputs` get a thicker outline.
+
+Edges carry **no text**; the edge type is conveyed by color only:
+
+| Edge kind | Declared by | Color |
+|---|---|---|
+| `input` | `_input_` | `#3b82f6` (blue) |
+| `when` | `_when_` | `#f59e0b` (orange) |
+| `require` | `_require_` | `#94a3b8` (grey) |
+
+`Workflow.export_diagram(path)` writes the text and picks the backend from the suffix:
+
+| Suffix | Behavior |
+|---|---|
+| `.mmd` / `.mermaid` | Plain UTF-8 text, no extra dependency. |
+| `.svg` / `.png` / `.jpg` / `.jpeg` / `.pdf` | Rendered through the optional `mermaidx` dependency. |
+
+```bash
+pip install "con_dag[viz]"   # optional renderer
+```
+
+```python
+wf.export_diagram("dag.mmd")                 # text only
+wf.export_diagram("dag.svg", theme="dark")   # rendered, needs con_dag[viz]
+wf.export_diagram("dag.png", scale=2.0)      # raster scale: .png / .jpg / .jpeg only
+```
+
+Unknown or missing suffixes raise `ConfigError`; without `mermaidx`, rendered suffixes raise `VizDependencyError` while `.mmd` keeps working. The return value is the resolved absolute path string, and parent directories are never created implicitly. The module functions `con_dag.viz.to_mermaid(wf)` and `con_dag.viz.render_diagram(source, path)` expose the same two steps.
+
 ## YAML reference
 
 ### Top level
@@ -376,6 +417,8 @@ Validation failures raise `ConfigError` with the node name.
 | `Workflow.graph` | Built `networkx.MultiDiGraph`; every edge carries a `kind` (`input` / `when` / `require`). |
 | `Workflow.nodes` | Mapping of node name → `Node`. |
 | `Workflow.topological_order` | Node names in dependency order. |
+| `Workflow.to_mermaid(direction="TD") -> str` | Export the validated graph as mermaid `flowchart` text. |
+| `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | Write the diagram; `.mmd` is plain text, rendered suffixes need `con_dag[viz]`. Returns the resolved absolute path. |
 
 ## Error model
 
@@ -387,6 +430,7 @@ Validation failures raise `ConfigError` with the node name.
 | `WhenEvaluationError` | `bool(value)` on a `_when_` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
 | `NodeOutputError` | A node returned `_stop_` that is not a `bool`; carries `node_name` and the offending value. |
 | `StopEvaluationError` | The `_stop_` condition function raises, or returns a non-`bool`; carries `node_name` and the original exception (`__cause__`) or the offending result. |
+| `VizDependencyError` | A rendered diagram suffix was requested without the optional `mermaidx` dependency; install `con_dag[viz]`. |
 
 All exceptions inherit from `ConDagError`.
 
@@ -423,6 +467,7 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 | `graph.py` | DAG construction, static validation, topological order |
 | `engine.py` | Serial execution loop, `_input_` injection, `_require_` gating, conditional skip, producer-side termination, fail-fast |
 | `ops.py` | Built-in glue operators (`con_dag.ops`) |
+| `viz.py` | Mermaid text generation and optional diagram rendering |
 | `errors.py` | Exception types |
 
 The library deliberately avoids Hydra's global `compose`/`initialize` APIs: it uses `OmegaConf.load` and `hydra.utils.instantiate`, so it can be embedded in an application that already uses Hydra.

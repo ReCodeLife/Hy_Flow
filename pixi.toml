@@ -34,6 +34,10 @@ build = ">=1.2, <2"
 twine = ">=5, <7"
 setuptools = ">=77"
 
+[feature.viz.pypi-dependencies]
+mermaidx = ">=0.11, <1"
+
 [environments]
 default = { features = [], solve-group = "default" }
 build = { features = ["build"], solve-group = "default" }
+viz = { features = ["viz"], solve-group = "default" }

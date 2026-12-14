@@ -7,6 +7,7 @@
 - ``WhenEvaluationError``：_when_ 条件求值失败，携带引用方与被引用节点名
 - ``NodeOutputError``：节点返回值违反输出契约（``_stop_`` 非布尔），携带节点名与非法值
 - ``StopEvaluationError``：配置级 _stop_ 条件函数调用失败或返回非布尔，携带断路声明节点名
+- ``VizDependencyError``：结构图渲染缺少可选依赖 mermaidx
 """
 
 from __future__ import annotations
@@ -68,6 +69,10 @@ class NodeOutputError(ConDagError):
         super().__init__(
             f"节点 '{node_name}' 的返回值 '_stop_' 必须为布尔，实际为 {value!r}"
         )
+
+
+class VizDependencyError(ConDagError):
+    """渲染结构图需要可选依赖 mermaidx，但当前环境未安装。"""
 
 
 class StopEvaluationError(ConDagError):

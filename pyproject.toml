@@ -29,6 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+viz = ["mermaidx>=0.11,<1"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
