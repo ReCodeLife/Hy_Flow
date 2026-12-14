@@ -407,6 +407,23 @@ nodes:
 
 校验失败抛出 `ConfigError`，并携带节点名。
 
+### 节点描述（`NodeSpec`）
+
+构建出的 `Node` 把静态参数绑定为 `functools.partial`（`node.fn`）。当需要把节点当作**纯数据**使用——检查、序列化、跨进程传递——`node.to_spec()` 返回一个 `NodeSpec` dataclass，恰好承载重建该节点所需的全部信息：
+
+| 字段 | 含义 |
+|---|---|
+| `name` | 节点名 |
+| `target` | 原始 `_target_` 字符串（永远不是 partial） |
+| `static_kwargs` / `inputs` / `requires` / `when` | 与 `Node` 上解析结果一致的数据 |
+| `stop_target` / `stop_static_kwargs` | `_stop_` 条件函数路径及其静态参数（未声明时为 `None` / `{}`） |
+
+`NodeSpec` 不含任何活 callable、`functools.partial`、闭包或已绑定实例，因此可安全检查和（在下述边界内）序列化。导出时对映射字段做浅拷贝，修改 spec 不会影响源 `Node`。
+
+`con_dag.spec.resolve_callable(spec)` 用与构建期完全一致的 `instantiate({..., "_target_": target, "_partial_": True})` 形态重建绑定后的 `partial`；`con_dag.spec.resolve_stop(spec)` 对停止条件做同样的事（`stop_target` 为 `None` 时返回 `None`）。二者都不执行节点逻辑，只重新绑定静态参数。
+
+**序列化边界：** `NodeSpec` 可序列化**当且仅当**其静态参数（`static_kwargs` / `stop_static_kwargs`）可序列化。spec 自身是纯数据；静态参数中放入的对象（打开的文件、lambda、框架句柄等）仍由调用方负责。库自身不做任何序列化，执行引擎继续使用构建期的 `Node.fn`。
+
 ## API
 
 | API | 说明 |
@@ -416,6 +433,8 @@ nodes:
 | `Workflow.run() -> dict` | 按拓扑序执行，返回全量上下文或 `outputs` 声明的子集。 |
 | `Workflow.graph` | 构建完成的 `networkx.MultiDiGraph`；每条边携带 `kind`（`input` / `when` / `require`）。 |
 | `Workflow.nodes` | 节点名 → `Node` 的映射。 |
+| `Node.to_spec() -> NodeSpec` | 把节点导出为纯数据 `NodeSpec`（不含活 callable）；映射字段浅拷贝。 |
+| `NodeSpec` | 描述节点的 dataclass：`name` / `target` / `static_kwargs` / `inputs` / `requires` / `when` / `stop_target` / `stop_static_kwargs`。 |
 | `Workflow.topological_order` | 满足依赖约束的节点名序列。 |
 | `Workflow.to_mermaid(direction="TD") -> str` | 把校验后的图导出为 mermaid `flowchart` 文本。 |
 | `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | 导出结构图；`.mmd` 为纯文本，渲染后缀需要 `con_dag[viz]`。返回解析后的绝对路径。 |

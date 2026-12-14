@@ -407,6 +407,23 @@ Before execution, `Workflow.load()` validates each node with `inspect.signature`
 
 Validation failures raise `ConfigError` with the node name.
 
+### Node specs (`NodeSpec`)
+
+Each built `Node` binds its static parameters into a `functools.partial` (`node.fn`). When the node is needed as **plain data** — inspection, serialization, cross-process hand-off — `node.to_spec()` returns a `NodeSpec` dataclass holding exactly what is required to rebuild it:
+
+| Field | Meaning |
+|---|---|
+| `name` | node name |
+| `target` | the original `_target_` string (never a partial) |
+| `static_kwargs` / `inputs` / `requires` / `when` | the same parsed data as on `Node` |
+| `stop_target` / `stop_static_kwargs` | the `_stop_` condition path and its static parameters (`None` / `{}` when absent) |
+
+A `NodeSpec` contains no live callable, `functools.partial`, closure or bound instance, so it is safe to inspect and (within the boundary below) serialize. Mapping fields are shallow-copied on export, so mutating the spec never affects the source `Node`.
+
+`con_dag.spec.resolve_callable(spec)` rebuilds the bound `partial` with the same `instantiate({..., "_target_": target, "_partial_": True})` form used at build time; `con_dag.spec.resolve_stop(spec)` does the same for the stop condition (`None` when `stop_target` is `None`). Neither executes node logic — they only rebind static parameters.
+
+**Serialization boundary:** a `NodeSpec` is serializable **if and only if** its static parameters (`static_kwargs` / `stop_static_kwargs`) are serializable. The spec itself is plain data; objects placed inside static parameters (open files, lambdas, framework handles, ...) remain the caller's responsibility. The library performs no serialization itself, and the execution engine keeps using the build-time `Node.fn`.
+
 ## API
 
 | API | Description |
@@ -416,6 +433,8 @@ Validation failures raise `ConfigError` with the node name.
 | `Workflow.run() -> dict` | Execute in topological order; return the full context or the declared `outputs` subset. |
 | `Workflow.graph` | Built `networkx.MultiDiGraph`; every edge carries a `kind` (`input` / `when` / `require`). |
 | `Workflow.nodes` | Mapping of node name → `Node`. |
+| `Node.to_spec() -> NodeSpec` | Export the node as a plain-data `NodeSpec` (no live callable); mapping fields are shallow-copied. |
+| `NodeSpec` | Dataclass describing a node: `name` / `target` / `static_kwargs` / `inputs` / `requires` / `when` / `stop_target` / `stop_static_kwargs`. |
 | `Workflow.topological_order` | Node names in dependency order. |
 | `Workflow.to_mermaid(direction="TD") -> str` | Export the validated graph as mermaid `flowchart` text. |
 | `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | Write the diagram; `.mmd` is plain text, rendered suffixes need `con_dag[viz]`. Returns the resolved absolute path. |

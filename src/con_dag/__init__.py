@@ -40,12 +40,14 @@ from .errors import (
     WhenEvaluationError,
 )
 from .graph import build_graph, topological_order, validate_graph
+from .spec import NodeSpec
 
 __all__ = [
     "Workflow",
     "run",
     "viz",
     "Node",
+    "NodeSpec",
     "ConDagError",
     "ConfigError",
     "GraphError",

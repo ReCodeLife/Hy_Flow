@@ -19,6 +19,7 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from .errors import ConfigError
+from .spec import NodeSpec
 
 logger = logging.getLogger("con_dag")
 
@@ -43,6 +44,8 @@ class Node:
     - ``static_kwargs``：节点配置中除保留键外的所有键
     - ``when``：可选的运行期条件引用（YAML 键 ``_when_``，值为上游节点名）
     - ``stop_fn``：可选的生产者侧断路条件（YAML 键 ``_stop_``），以节点输出为唯一位置实参
+    - ``stop_target`` / ``stop_static_kwargs``：``stop_fn`` 的纯数据视图（与 ``stop_fn`` 同源），
+      供 ``to_spec()`` 无损导出；``stop_target`` 为 ``None`` 表示未声明 ``_stop_``
     """
 
     name: str
@@ -53,6 +56,25 @@ class Node:
     static_kwargs: dict[str, Any] = field(default_factory=dict)
     when: str | None = None
     stop_fn: Callable[..., Any] | None = None
+    stop_target: str | None = None
+    stop_static_kwargs: dict[str, Any] = field(default_factory=dict)
+
+    def to_spec(self) -> NodeSpec:
+        """无损导出为纯数据 ``NodeSpec``，不修改源节点。
+
+        映射字段做浅拷贝，避免 ``NodeSpec`` 与 ``Node`` 共享同一份可变结构；
+        源节点的 ``fn`` / ``stop_fn`` 不进入 ``NodeSpec``。
+        """
+        return NodeSpec(
+            name=self.name,
+            target=self.target,
+            static_kwargs=dict(self.static_kwargs),
+            inputs=dict(self.inputs),
+            requires=tuple(self.requires),
+            when=self.when,
+            stop_target=self.stop_target,
+            stop_static_kwargs=dict(self.stop_static_kwargs),
+        )
 
 
 def load_workflow(
@@ -118,7 +140,7 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
     inputs = _parse_inputs(name, raw.get("_input_"))
     requires = _parse_require(name, raw.get("_require_"))
     when = _parse_when(name, raw.get("_when_"))
-    stop_fn = _parse_stop(name, raw.get("_stop_"))
+    stop_target, stop_static_kwargs, stop_fn = _parse_stop(name, raw.get("_stop_"))
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
 
     raw_callable = _resolve_callable(name, target)
@@ -141,6 +163,8 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
         static_kwargs=static_kwargs,
         when=when,
         stop_fn=stop_fn,
+        stop_target=stop_target,
+        stop_static_kwargs=stop_static_kwargs,
     )
 
 
@@ -155,37 +179,47 @@ def _parse_when(name: str, raw_when: Any) -> str | None:
     return raw_when
 
 
-def _parse_stop(name: str, raw_stop: Any) -> Callable[..., Any] | None:
-    """解析 ``_stop_`` 为绑定了静态参数的 partial 条件 callable（构建期不执行）。
+def _parse_stop(
+    name: str, raw_stop: Any
+) -> tuple[str | None, dict[str, Any], Callable[..., Any] | None]:
+    """解析 ``_stop_`` 为纯数据与其绑定后的 partial 条件 callable（构建期不执行）。
 
     合法形式：① 非空字符串（条件函数路径）；② 含 ``_target_`` 的映射（可附带静态参数）。
+    返回 ``(stop_target, stop_static_kwargs, stop_fn)``；未声明时三者分别为
+    ``None`` / ``{}`` / ``None``。数据与绑定同源产出，保证 ``Node.to_spec()`` 无损。
     """
     if raw_stop is None:
-        return None
+        return None, {}, None
 
     if isinstance(raw_stop, str):
-        target: Any = raw_stop
-        static_kwargs: dict[str, Any] = {}
+        stop_target: Any = raw_stop
+        stop_static_kwargs: dict[str, Any] = {}
     elif isinstance(raw_stop, dict):
-        target = raw_stop.get("_target_")
-        static_kwargs = {key: value for key, value in raw_stop.items() if key != "_target_"}
+        stop_target = raw_stop.get("_target_")
+        stop_static_kwargs = {
+            key: value for key, value in raw_stop.items() if key != "_target_"
+        }
     else:
-        target = None
-        static_kwargs = {}
+        stop_target = None
+        stop_static_kwargs = {}
 
-    if not isinstance(target, str) or not target:
+    if not isinstance(stop_target, str) or not stop_target:
         raise ConfigError(
             f"节点 '{name}' 的 '_stop_' 必须是非空字符串（条件函数路径）"
             f"或含 '_target_' 的映射，实际为 {raw_stop!r}"
         )
 
     try:
-        stop_fn = instantiate({**static_kwargs, "_target_": target, "_partial_": True})
+        stop_fn = instantiate(
+            {**stop_static_kwargs, "_target_": stop_target, "_partial_": True}
+        )
     except Exception as exc:  # noqa: BLE001
-        raise ConfigError(f"节点 '{name}' 的 '_stop_' 无法解析为 '{target}': {exc}") from exc
+        raise ConfigError(
+            f"节点 '{name}' 的 '_stop_' 无法解析为 '{stop_target}': {exc}"
+        ) from exc
 
-    _validate_stop_signature(name, stop_fn, target)
-    return stop_fn
+    _validate_stop_signature(name, stop_fn, stop_target)
+    return stop_target, stop_static_kwargs, stop_fn
 
 
 def _validate_stop_signature(
