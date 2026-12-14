@@ -19,6 +19,7 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from .errors import ConfigError
+from .parallel import TaskExecutor, gather, parallel
 from .spec import NodeSpec
 
 logger = logging.getLogger("con_dag")
@@ -46,6 +47,8 @@ class Node:
     - ``stop_fn``：可选的生产者侧断路条件（YAML 键 ``_stop_``），以节点输出为唯一位置实参
     - ``stop_target`` / ``stop_static_kwargs``：``stop_fn`` 的纯数据视图（与 ``stop_fn`` 同源），
       供 ``to_spec()`` 无损导出；``stop_target`` 为 ``None`` 表示未声明 ``_stop_``
+    - ``region_end`` / ``executor``：并行区域起点才有的区域元数据（配对 ``gather`` 节点名与
+      执行器实例）；二者在 config 阶段被截流，不绑定进 splitter 的 ``partial``
     """
 
     name: str
@@ -58,6 +61,8 @@ class Node:
     stop_fn: Callable[..., Any] | None = None
     stop_target: str | None = None
     stop_static_kwargs: dict[str, Any] = field(default_factory=dict)
+    region_end: str | None = None
+    executor: TaskExecutor | None = None
 
     def to_spec(self) -> NodeSpec:
         """无损导出为纯数据 ``NodeSpec``，不修改源节点。
@@ -144,6 +149,13 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
     static_kwargs = {key: value for key, value in raw.items() if key not in RESERVED_KEYS}
 
     raw_callable = _resolve_callable(name, target)
+    region_end: str | None = None
+    executor: TaskExecutor | None = None
+    if raw_callable is parallel:
+        region_end, executor = _extract_region_metadata(name, static_kwargs)
+    elif raw_callable is gather:
+        static_kwargs = _resolve_gather_reducer(name, static_kwargs)
+
     static_kwargs = _inject_base_dir(name, raw_callable, static_kwargs, base_dir)
     _validate_signature(name, raw_callable, inputs, static_kwargs)
 
@@ -165,7 +177,96 @@ def _build_node(name: str, raw: Any, base_dir: Path) -> Node:
         stop_fn=stop_fn,
         stop_target=stop_target,
         stop_static_kwargs=stop_static_kwargs,
+        region_end=region_end,
+        executor=executor,
     )
+
+
+def _extract_region_metadata(
+    name: str,
+    static_kwargs: dict[str, Any],
+) -> tuple[str, TaskExecutor]:
+    """把并行区域起点的 ``end`` / ``executor`` 截流为区域元数据。
+
+    二者 MUST NOT 进入 splitter 的 ``partial``；``num_parts`` / ``n_per_part``
+    保留为 splitter 静态参数，并校验恰好提供一个正整数。返回
+    ``(配对 gather 节点名, 执行器实例)``。
+    """
+    end = static_kwargs.pop("end", None)
+    if not isinstance(end, str) or not end:
+        raise ConfigError(
+            f"并行区域起点 '{name}' 缺少必填的 'end'（配对 gather 节点名）"
+        )
+
+    raw_executor = static_kwargs.pop("executor", None)
+    if isinstance(raw_executor, str):
+        executor_cfg: dict[str, Any] = {"_target_": raw_executor}
+    elif isinstance(raw_executor, dict):
+        executor_cfg = dict(raw_executor)
+    else:
+        raise ConfigError(
+            f"并行区域起点 '{name}' 缺少必填的 'executor'"
+            f"（如 {{_target_: con_dag.parallel.ThreadExecutor}}）"
+        )
+    try:
+        executor = instantiate(executor_cfg)
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(
+            f"并行区域起点 '{name}' 的 'executor' 实例化失败: {exc}"
+        ) from exc
+    if not callable(getattr(executor, "map", None)):
+        raise ConfigError(
+            f"并行区域起点 '{name}' 的 'executor' 必须实现 map(fn, items)，"
+            f"实际为 {type(executor).__name__}"
+        )
+
+    has_num_parts = "num_parts" in static_kwargs
+    has_n_per_part = "n_per_part" in static_kwargs
+    if has_num_parts == has_n_per_part:
+        raise ConfigError(
+            f"并行区域起点 '{name}' 的 'num_parts' 与 'n_per_part' 必须恰好提供一个"
+        )
+    key = "num_parts" if has_num_parts else "n_per_part"
+    value = static_kwargs[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(
+            f"并行区域起点 '{name}' 的 '{key}' 必须是正整数，实际为 {value!r}"
+        )
+    return end, executor
+
+
+def _resolve_gather_reducer(
+    name: str,
+    static_kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """把 gather 的 ``reducer`` 规范化为内嵌 ``_partial_: true`` 的纯数据配置。
+
+    支持字符串路径或含 ``_target_`` 的映射；库内自动注入 ``_partial_``，用户无需
+    书写 Hydra 内部键。返回值仍是纯数据，``Node.to_spec()`` 可无损导出并重建。
+    未声明 ``reducer`` 时原样返回。
+    """
+    raw_reducer = static_kwargs.get("reducer")
+    if raw_reducer is None:
+        return static_kwargs
+
+    if isinstance(raw_reducer, str):
+        reducer_cfg: dict[str, Any] = {"_target_": raw_reducer}
+    elif isinstance(raw_reducer, dict):
+        reducer_cfg = dict(raw_reducer)
+    else:
+        raise ConfigError(
+            f"节点 '{name}' 的 'reducer' 必须是 callable 路径字符串或含 '_target_' 的映射，"
+            f"实际为 {raw_reducer!r}"
+        )
+    reducer_cfg["_partial_"] = True
+    try:
+        instantiate(reducer_cfg)
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(
+            f"节点 '{name}' 的 'reducer' 无法解析为 '{reducer_cfg.get('_target_')}': {exc}"
+        ) from exc
+
+    return {**static_kwargs, "reducer": reducer_cfg}
 
 
 def _parse_when(name: str, raw_when: Any) -> str | None:

@@ -1,0 +1,25 @@
+nodes:
+  numbers:
+    _target_: examples.example_nodes.make_numbers
+    count: 8
+  split:
+    _target_: con_dag.parallel.parallel
+    _input_:
+      data: numbers
+    end: merge
+    executor:
+      _target_: con_dag.parallel.ThreadExecutor
+      max_workers: 4
+    num_parts: 3
+  scale:
+    _target_: examples.example_nodes.scale_values
+    _input_:
+      part: split
+    factor: 10
+  merge:
+    _target_: con_dag.parallel.gather
+    _input_:
+      rows: scale
+    reducer: examples.example_nodes.flatten_batches
+
+outputs: [merge]

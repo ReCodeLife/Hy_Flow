@@ -3,6 +3,7 @@
 分层原则：
 - ``ConfigError``：YAML 配置结构、节点实例化、节点签名校验相关错误
 - ``GraphError``：构图与构图期静态校验（环、引用、outputs）相关错误
+- ``ParallelRegionError``：并行区域配对、闭合性、嵌套/重叠与 outputs 限制相关错误
 - ``NodeExecutionError``：执行期节点抛出的异常，包装后携带节点名
 - ``WhenEvaluationError``：_when_ 条件求值失败，携带引用方与被引用节点名
 - ``NodeOutputError``：节点返回值违反输出契约（``_stop_`` 非布尔），携带节点名与非法值
@@ -28,6 +29,10 @@ class ConfigError(ConDagError):
 
 class GraphError(ConDagError):
     """DAG 构图或构图期校验失败。"""
+
+
+class ParallelRegionError(GraphError):
+    """并行区域构建期校验失败（配对、收敛、嵌套、重叠、outputs 限制）。"""
 
 
 class NodeExecutionError(ConDagError):

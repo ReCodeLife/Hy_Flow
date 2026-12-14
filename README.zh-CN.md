@@ -33,6 +33,7 @@ result = con_dag.run("workflow.yaml")
 - **`_when_` 条件节点**：节点可引用某个上游节点，其输出为 falsy 时跳过该节点；跳过会沿 `_input_` 与 `_require_` 级联到所有下游。
 - **`_stop_` 生产者侧断路，双源并存**：节点可在返回值中携带 `_stop_: true`，也可在 YAML 中声明 `_stop_` 条件函数；任一成立即终止其 `_input_` / `_require_` 下游，而 `_when_` 引用不受影响。
 - **输出信封（`_res_` / `_stop_`）**：返回 `{"_res_": 值, "_stop_": true}` 即可让标量结果与停止信号并存；非映射输出保持原有行为不变。
+- **并行区域**：两个内置节点（`con_dag.parallel.parallel` / `con_dag.parallel.gather`）把严格闭合的子 DAG 变成「同一子流程跑多份数据分片」，可选串行、线程或进程执行；结果按分区序收集，缺位以 `SKIPPED` 占位。
 - **可选 `outputs` 声明**：YAML 可声明 `run()` 对外暴露哪些节点的结果。
 - **内置胶水算子**：`con_dag.ops` 覆盖 YAML/JSON/文本读写、JSONPath 查询、dict/list 组装、`argv` 解析、文件落盘与调试打点。
 
@@ -165,6 +166,50 @@ wf.export_diagram("dag.png", scale=2.0)      # 栅格放大：仅 .png / .jpg / 
 ```
 
 未知后缀与无后缀抛 `ConfigError`；未安装 `mermaidx` 时渲染后缀抛 `VizDependencyError`，而 `.mmd` 仍可正常导出。返回值为解析后的绝对路径字符串，父目录不存在时不会隐式创建。模块函数 `con_dag.viz.to_mermaid(wf)` 与 `con_dag.viz.render_diagram(source, path)` 暴露同样的两步。
+
+## 并行区域
+
+**并行区域**把一段子 DAG 跑在多份数据分片上，可选线程或进程。区域由两个内置节点声明，不需要任何新 YAML 语法：
+
+```yaml
+nodes:
+  docs:
+    _target_: mylib.load_docs
+  start:
+    _target_: con_dag.parallel.parallel
+    _input_:
+      data: docs                  # 必须是普通 Python list
+    end: merge                    # 配对的 gather 节点
+    executor:
+      _target_: con_dag.parallel.ThreadExecutor
+      max_workers: 4
+    num_parts: 4                  # 或 n_per_part: 256
+  infer:
+    _target_: mylib.infer
+    _input_:
+      part: start                 # 隐式 scatter：当前任务的分区
+  merge:
+    _target_: con_dag.parallel.gather
+    _input_:
+      rows: infer                 # 隐式 gather：按分区序排列的列表
+outputs: [merge]
+```
+
+规则：
+
+- 起点的 `_target_` MUST 为 `con_dag.parallel.parallel`。splitter 固定内置、不可插拔，只把 `list` 切成连续块：`num_parts=N` 切成至多 N 个近似等长块，`n_per_part=K` 每块 K 个；二者必须恰好提供一个。空 list 得到 0 个分区。
+- `end` 与 `executor` 是**区域元数据**：构建期被截流，绝不绑进 splitter。`executor` 必填，指向 `SerialExecutor`、`ThreadExecutor(max_workers=...)` 或 `ProcessExecutor(max_workers=...)`。
+- 区域 body 是严格夹在 `start` 与 `end` 之间的全部节点，且必须**严格闭合**：body 节点只能读 `start` 与其他 body 节点。任何发散分支（从起点可达但不通向终点）或外部注入（通向终点但不从起点可达，含 `_when_` / `_require_` 外部引用）都会在构建期抛 `ParallelRegionError`；终点必须从起点可达，且 `gather` 不得直接以起点为输入。
+- 不支持嵌套区域；一个 `gather` 只能被一个 `start` 认领；两个区域不得重叠。
+- `outputs` 可引用 `gather` 终点或区域外节点，绝不能引用起点或 body 节点。
+- 每个任务在区域边界对自己的分区 `deepcopy`，随后在任务内重建所有 body callable。静态参数跨任务共享、不拷贝；body 内部数据传递沿用既有的「同一引用」语义。
+- `gather` 的每个 `_input_` 形参收到一个列表：长度等于分区数、按**分区序号**（而非完成顺序）排列、以**形参名**出键。某任务没有产出时该位置为 `con_dag.SKIPPED` 哨兵（pickle 往返仍是同一对象）。可选 `reducer: pkg.reducer`（字符串）或 `_target_` 映射：它以 `{形参名: 列表}` 为唯一实参调用，返回值即节点载荷。
+- 任务内 `_stop_` 只在该任务内级联：不算区域失败，也不取消兄弟任务；其 egress 在 `gather` 中表现为 `SKIPPED`。
+- 失败保持 fail-fast，包装为含失败节点名与分区序号的 `NodeExecutionError`。`ThreadExecutor` 停止派发新任务、等在飞线程自然结束、抛分区序号最小的失败；`ProcessExecutor` 停止派发并 `terminate` 在飞进程。
+
+执行器选型：线程共享同一解释器，受 GIL 限制，`ThreadExecutor` 只对 IO-bound 有收益；CPU-bound 请用 `ProcessExecutor`。在 `spawn` 启动方式（Windows/macOS 默认）下，工作流必须运行在 `if __name__ == "__main__":` 守卫内，所有 `_target_` 都必须可导入（定义在 `__main__` 里的函数不可用），分区数据与静态参数必须可 pickle。序列化失败会显式报错并注明分区序号，绝不静默降级为串行。
+
+并行区域**尚未**纳入 `Workflow.to_mermaid()` / `export_diagram()` 的可视化：结构图把区域节点当作普通节点绘制，不做区域分组。
 
 ## YAML 参考
 
@@ -438,6 +483,9 @@ nodes:
 | `Workflow.topological_order` | 满足依赖约束的节点名序列。 |
 | `Workflow.to_mermaid(direction="TD") -> str` | 把校验后的图导出为 mermaid `flowchart` 文本。 |
 | `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | 导出结构图；`.mmd` 为纯文本，渲染后缀需要 `con_dag[viz]`。返回解析后的绝对路径。 |
+| `Workflow.region_plans` | 并行区域的构建期缓存：起点名 → `RegionPlan`（`end_name` / `body_names` / `egress_names` / `region_spec` / `executor`）。 |
+| `con_dag.parallel.parallel` / `con_dag.parallel.gather` | 内置区域端点；`gather` 同时以 `con_dag.gather` 导出。`con_dag.parallel` 是模块，因此 splitter 需写 `con_dag.parallel.parallel`。 |
+| `con_dag.SKIPPED` | `gather` 输入列表中的缺位哨兵。 |
 
 ## 错误模型
 
@@ -449,6 +497,7 @@ nodes:
 | `WhenEvaluationError` | `_when_` 引用的输出 `bool(value)` 抛异常；携带 `node_name`、`referenced_node` 与原始异常（`__cause__`）。 |
 | `NodeOutputError` | 节点返回的 `_stop_` 不是 `bool`；携带 `node_name` 与非法值。 |
 | `StopEvaluationError` | `_stop_` 条件函数抛异常，或返回非 `bool`；携带 `node_name` 与原始异常（`__cause__`）或实际返回值。 |
+| `ParallelRegionError` | 并行区域构建失败：配对错误、分支不收敛、外部注入、终点不可达、嵌套、区域重叠，或 `outputs` 引用了起点 / body 节点。 |
 | `VizDependencyError` | 请求渲染后缀但未安装可选依赖 `mermaidx`；请安装 `con_dag[viz]`。 |
 
 所有异常均继承自 `ConDagError`。
@@ -460,12 +509,14 @@ nodes:
 - 被跳过的节点不调用、不写入上下文，并沿 `_input_` 与 `_require_` 级联跳过；跳过不是失败，不触发 fail-fast。
 - `_stop_` 任一来源成立的节点为**已终止**：执行过、payload 保留在上下文，但其 `_input_` / `_require_` 下游级联跳过（无逃生门）；`_when_` 引用不受影响。
 - 每个节点结果都归一化为 `(payload, stop)`；`_res_`/`_stop_` 绝不泄漏到上下文、下游参数、`_when_` 或 `run()` 返回值。
+- 外层遍历到达并行区域起点时，整个区域被下沉执行：起点执行一次，body 按分区各执行一次（串行 / 线程 / 进程），`gather` 为每个 `_input_` 形参收集一个列表，随后外层串行循环从 `gather` 继续。body 节点与终点绝不会被外层重复执行。
+- 区域起点被跳过（`_when_` 为假、硬依赖被阻断或自身 `_stop_` 成立）时，整个区域级联跳过，记一条 `DEBUG`，不写上下文。
 - 第一个执行异常会终止整个工作流（fail-fast）。无重试、无恢复、无部分结果。
 - `run()` 返回 `{节点名: 结果}` 映射（被跳过的节点不在其中），或 YAML 中声明的 `outputs` 子集。
 
 ## 非目标
 
-- 并行执行（线程/进程）
+- 嵌套并行区域、自定义 splitter、跨区域并行（多个区域仍按顺序执行）
 - 重试、超时、缓存、断点续跑
 - 表达式 DSL、循环（for-each / while）、子工作流、单节点多输出
 - CLI 与可视化界面
@@ -484,7 +535,8 @@ YAML ──OmegaConf.load──▶ 节点配置 ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML 加载、节点解析、`_partial_: true` 注入、签名校验 |
 | `graph.py` | DAG 构建、静态校验、拓扑序 |
-| `engine.py` | 串行执行循环、`_input_` 注入、`_require_` 门控、条件跳过、生产者侧断路、fail-fast |
+| `engine.py` | 串行执行循环、`_input_` 注入、`_require_` 门控、条件跳过、生产者侧断路、并行区域下沉、fail-fast |
+| `parallel.py` | 区域端点（`parallel` / `gather`）、`RegionSpec` + `body_task`、任务执行器、`SKIPPED` 哨兵 |
 | `ops.py` | 内置胶水算子（`con_dag.ops`） |
 | `viz.py` | mermaid 文本生成与可选结构图渲染 |
 | `errors.py` | 异常类型 |

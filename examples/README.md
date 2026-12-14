@@ -143,3 +143,24 @@ pixi run -e viz python -m examples.export_diagram
 ```
 
 产物 `examples/pipeline.mmd` 与 `examples/pipeline.svg` 已被 `.gitignore` 忽略。
+
+## 并行区域示例
+
+`parallel.yaml` 演示并行区域：`split` 把 `numbers` 切成 3 份连续分区（`num_parts: 3`），
+`scale` 在线程池（`ThreadExecutor`，`max_workers: 4`）中按分区并发执行，`merge`（`gather`）
+按分区序收集结果并用 `flatten_batches` reducer 拼平：
+
+```powershell
+pixi run python -c "import con_dag; print(con_dag.run('examples/parallel.yaml'))"
+# {'merge': [0, 10, 20, 30, 40, 50, 60, 70]}
+```
+
+要点：
+
+- `split._target_` 固定为 `con_dag.parallel.parallel`，`end` / `executor` 是区域元数据，不绑进 splitter；
+- `scale` 以 `_input_: {part: split}` 隐式拿到当前任务的分区，无需新语法；
+- `merge` 的 `_input_: {rows: scale}` 形参名即结果键，缺位为 `con_dag.SKIPPED`（本例无缺位）；
+- 区域 body 必须严格闭合：只能读起点与其他 body 节点，否则构建期抛 `ParallelRegionError`；
+- 进程模式（`ProcessExecutor`）需 `__main__` 守卫与可 pickle 的分区/静态参数，详见根目录 README。
+
+结构图导出暂不区分并行区域，区域节点按普通节点绘制。

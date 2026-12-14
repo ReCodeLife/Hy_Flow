@@ -26,7 +26,7 @@ from pathlib import Path
 
 import networkx as nx
 
-from . import viz
+from . import parallel, viz
 from .config import Node, load_workflow
 from .engine import execute
 from .errors import (
@@ -35,11 +35,19 @@ from .errors import (
     GraphError,
     NodeExecutionError,
     NodeOutputError,
+    ParallelRegionError,
     StopEvaluationError,
     VizDependencyError,
     WhenEvaluationError,
 )
-from .graph import build_graph, topological_order, validate_graph
+from .graph import build_graph, find_parallel_regions, topological_order, validate_graph
+from .parallel import (
+    SKIPPED,
+    ProcessExecutor,
+    SerialExecutor,
+    ThreadExecutor,
+    gather,
+)
 from .spec import NodeSpec
 
 __all__ = [
@@ -48,9 +56,16 @@ __all__ = [
     "viz",
     "Node",
     "NodeSpec",
+    "parallel",
+    "gather",
+    "SerialExecutor",
+    "ThreadExecutor",
+    "ProcessExecutor",
+    "SKIPPED",
     "ConDagError",
     "ConfigError",
     "GraphError",
+    "ParallelRegionError",
     "NodeExecutionError",
     "NodeOutputError",
     "StopEvaluationError",
@@ -71,10 +86,12 @@ class Workflow:
         nodes: dict[str, Node],
         graph: nx.MultiDiGraph,
         outputs: list[str] | None = None,
+        region_plans: dict | None = None,
     ) -> None:
         self.nodes = nodes
         self.graph = graph
         self.outputs = outputs
+        self.region_plans = region_plans or {}
 
     @classmethod
     def load(
@@ -86,11 +103,20 @@ class Workflow:
 
         ``base_dir`` 为可选基准目录：显式提供时解析为绝对路径，否则取
         ``Path.cwd()``；仅注入给签名中显式声明 ``base_dir`` 的节点。
+        并行区域在此阶段完成收敛/闭合校验并缓存 ``region_plans``。
         """
         nodes, outputs = load_workflow(str(yaml_path), base_dir=base_dir)
         graph = build_graph(nodes)
         validate_graph(graph, nodes, outputs)
-        return cls(nodes, graph, outputs)
+        effective_base_dir = (
+            str(Path(base_dir).expanduser().resolve())
+            if base_dir is not None
+            else str(Path.cwd())
+        )
+        region_plans = find_parallel_regions(
+            nodes, graph, outputs, base_dir=effective_base_dir
+        )
+        return cls(nodes, graph, outputs, region_plans=region_plans)
 
     @property
     def topological_order(self) -> list[str]:
@@ -99,7 +125,7 @@ class Workflow:
 
     def run(self) -> dict:
         """按拓扑序执行全部节点，返回结果上下文（或 outputs 声明的子集）。"""
-        return execute(self.nodes, self.graph, self.outputs)
+        return execute(self.nodes, self.graph, self.outputs, self.region_plans)
 
     def to_mermaid(self, direction: str = "TD") -> str:
         """导出结构图 mermaid 文本，零新增运行时依赖。"""

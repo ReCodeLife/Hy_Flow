@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 #: ``tracked`` 的调用记录，用于验证构建阶段不执行节点
@@ -21,6 +22,12 @@ RETURNED_MAPPINGS: list[dict[str, Any]] = []
 
 #: 配置级 stop 条件函数收到的实参，用于验证入参为归一化载荷
 STOP_ARGS: list[Any] = []
+
+#: 并行区域源节点返回的原始桶列表（按引用切分，用于验证边界深拷贝）
+BUCKETS: list[list[Any]] = []
+
+#: 并行执行器测试：任务派发记录（线程模式共享，进程模式不可见）
+TASK_LOG: list[Any] = []
 
 
 def identity(value):
@@ -234,4 +241,84 @@ def fail(value):
 
 def never(value):
     EXEC_ORDER.append("never")
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# 并行区域 / 并行执行器辅助节点
+# --------------------------------------------------------------------------- #
+
+
+def load_buckets():
+    """返回模块级原始桶列表（同一引用），用于验证边界深拷贝隔离。"""
+    BUCKETS.clear()
+    BUCKETS.extend([[0, 1], [2, 3], [4, 5], [6, 7]])
+    return BUCKETS
+
+
+def range_list(count=0):
+    """返回长度为 ``count`` 的普通 list（避免 YAML 静态列表的 ListConfig）。"""
+    return list(range(count))
+
+
+def scale_partition(part, factor=2):
+    """对分区内的数值或一层嵌套数值列表逐元素乘 ``factor``。"""
+
+    def scale(value):
+        if isinstance(value, list):
+            return [item * factor for item in value]
+        return value * factor
+
+    return [scale(value) for value in part]
+
+
+def mutate_partition(part):
+    part.append("touched")
+    return part
+
+
+def scale_slow_first(part):
+    """第一个分区慢返回，用于验证 gather 按分区序而非完成序收集。"""
+    if part and part[0][0] == 0:
+        time.sleep(0.05)
+    return scale_partition(part, factor=10)
+
+
+def stop_on_two(part):
+    """分区内含数值 2 时在返回值中携带 ``_stop_``（支持一层嵌套桶）。"""
+    has_two = any(
+        2 in bucket if isinstance(bucket, list) else bucket == 2 for bucket in part
+    )
+    return {"_res_": part, "_stop_": has_two}
+
+
+def flat_rows(results):
+    return [item for rows in results["rows"] for item in rows]
+
+
+def count_rows(results):
+    return sum(len(rows) for rows in results["rows"])
+
+
+def delayed_double(value, delay=0.0):
+    time.sleep(delay)
+    return value * 2
+
+
+def record_task(value, fail_at=None):
+    TASK_LOG.append(value)
+    if fail_at is not None and value == fail_at:
+        raise ValueError(f"boom {value}")
+    return value
+
+
+def slow_fail(value, delay=0.0):
+    time.sleep(delay)
+    raise ValueError(f"boom {value}")
+
+
+def sleep_or_fail(value, fail_at=None, sleep=0.0):
+    if fail_at is not None and value == fail_at:
+        raise ValueError(f"boom {value}")
+    time.sleep(sleep)
     return value

@@ -33,6 +33,7 @@ Most workflow orchestrators (Prefect, Dagster, Airflow, ...) are built for distr
 - **Conditional nodes with `_when_`**: a node can reference an upstream node and is skipped when that output is falsy; skips cascade to downstream `_input_` and `_require_` dependencies.
 - **Producer-side termination, two sources**: a node can return `_stop_: true` in its output envelope, or declare a `_stop_` condition function in YAML; either one terminates its `_input_` / `_require_` downstream while `_when_` references stay independent.
 - **Output envelope (`_res_` / `_stop_`)**: return `{"_res_": value, "_stop_": true}` to carry a scalar payload alongside a stop signal. Non-mapping outputs keep working unchanged.
+- **Parallel regions**: two built-in nodes (`con_dag.parallel.parallel` / `con_dag.parallel.gather`) turn a strictly closed sub-DAG into per-shard work executed serially, with threads or with processes; results are collected in partition order with `SKIPPED` placeholders.
 - **Optional `outputs` declaration**: the YAML file can declare which node results are exposed by `run()`.
 - **Built-in glue operators**: `con_dag.ops` covers YAML/JSON/text IO, JSONPath queries, dict/list assembly, `argv` parsing, file output and debug echo.
 
@@ -165,6 +166,50 @@ wf.export_diagram("dag.png", scale=2.0)      # raster scale: .png / .jpg / .jpeg
 ```
 
 Unknown or missing suffixes raise `ConfigError`; without `mermaidx`, rendered suffixes raise `VizDependencyError` while `.mmd` keeps working. The return value is the resolved absolute path string, and parent directories are never created implicitly. The module functions `con_dag.viz.to_mermaid(wf)` and `con_dag.viz.render_diagram(source, path)` expose the same two steps.
+
+## Parallel regions
+
+A **parallel region** runs one sub-DAG over several data shards, using threads or processes. Two built-in nodes declare the region; no new YAML syntax is needed:
+
+```yaml
+nodes:
+  docs:
+    _target_: mylib.load_docs
+  start:
+    _target_: con_dag.parallel.parallel
+    _input_:
+      data: docs                  # must be a plain Python list
+    end: merge                    # paired gather node
+    executor:
+      _target_: con_dag.parallel.ThreadExecutor
+      max_workers: 4
+    num_parts: 4                  # or n_per_part: 256
+  infer:
+    _target_: mylib.infer
+    _input_:
+      part: start                 # implicit scatter: this task's shard
+  merge:
+    _target_: con_dag.parallel.gather
+    _input_:
+      rows: infer                 # implicit gather: list ordered by partition
+outputs: [merge]
+```
+
+Rules:
+
+- `start._target_` MUST be `con_dag.parallel.parallel`. The splitter is fixed (not pluggable) and only slices a `list` into contiguous blocks: `num_parts=N` yields at most N near-equal blocks, `n_per_part=K` puts K items per block; exactly one of the two is required. An empty list yields zero partitions.
+- `end` and `executor` are **region metadata**: they are stripped at build time and never bound into the splitter. `executor` is required and points to `SerialExecutor`, `ThreadExecutor(max_workers=...)` or `ProcessExecutor(max_workers=...)`.
+- The region body is every node strictly between `start` and `end`. It must be **strictly closed**: body nodes may only read `start` and other body nodes. Any divergent branch (reachable from `start` but not leading to `end`) or external injection (leading to `end` but not reachable from `start`), including external `_when_` / `_require_` references, fails at build time with `ParallelRegionError`. The end node must be reachable from the start, and `gather` may not read `start` directly.
+- Nesting is not supported, one `gather` can be claimed by a single `start`, and two regions may not overlap.
+- `outputs` may reference the `gather` node or nodes outside the region — never the start or a body node.
+- Each task `deepcopy`s its own partition at the region boundary, then rebuilds every body callable inside the task. Static parameters are shared, not copied; data passing inside the body keeps the usual same-reference semantics.
+- `gather` receives, per `_input_` parameter, a list whose length equals the number of partitions, ordered by **partition index** (not completion order) and keyed by the **parameter name**. A partition that produced no value contributes the `con_dag.SKIPPED` sentinel (pickle round-trips preserve the singleton). Optionally set `reducer: pkg.reducer` (string) or a `_target_` mapping: it is called with `{parameter_name: list}` and its return value becomes the node payload.
+- A task-local `_stop_` only cascades inside that task: it does not fail the region and does not cancel sibling tasks. Its egress shows up as `SKIPPED`.
+- Failures are fail-fast and wrapped in `NodeExecutionError` carrying the failing node and the partition index. `ThreadExecutor` stops dispatching new tasks, lets in-flight threads finish and raises the smallest failing partition index; `ProcessExecutor` stops dispatching and terminates in-flight processes.
+
+Executor choice: threads share one interpreter, so `ThreadExecutor` only helps IO-bound work (GIL); use `ProcessExecutor` for CPU-bound work. With the `spawn` start method (Windows/macOS default) the workflow must run under an `if __name__ == "__main__":` guard, every `_target_` must be importable (functions defined in `__main__` are not), and partitions plus static parameters must be picklable. A serialization failure is reported explicitly with the partition index; it never silently degrades to serial execution.
+
+Parallel regions are **not** visualized by `Workflow.to_mermaid()` / `export_diagram()` yet: the diagram shows the region's nodes and edges like any other nodes, with no region grouping.
 
 ## YAML reference
 
@@ -438,6 +483,9 @@ A `NodeSpec` contains no live callable, `functools.partial`, closure or bound in
 | `Workflow.topological_order` | Node names in dependency order. |
 | `Workflow.to_mermaid(direction="TD") -> str` | Export the validated graph as mermaid `flowchart` text. |
 | `Workflow.export_diagram(path, direction="TD", theme=None, scale=None) -> str` | Write the diagram; `.mmd` is plain text, rendered suffixes need `con_dag[viz]`. Returns the resolved absolute path. |
+| `Workflow.region_plans` | Build-time cache of parallel regions: region start name → `RegionPlan` (`end_name`, `body_names`, `egress_names`, `region_spec`, `executor`). |
+| `con_dag.parallel.parallel` / `con_dag.parallel.gather` | Built-in region endpoints; also exported as `con_dag.gather`. `con_dag.parallel` is the module, so the splitter is referenced as `con_dag.parallel.parallel`. |
+| `con_dag.SKIPPED` | Missing-egress sentinel used in `gather` input lists. |
 
 ## Error model
 
@@ -449,6 +497,7 @@ A `NodeSpec` contains no live callable, `functools.partial`, closure or bound in
 | `WhenEvaluationError` | `bool(value)` on a `_when_` reference raises; carries `node_name`, `referenced_node` and the original exception (`__cause__`). |
 | `NodeOutputError` | A node returned `_stop_` that is not a `bool`; carries `node_name` and the offending value. |
 | `StopEvaluationError` | The `_stop_` condition function raises, or returns a non-`bool`; carries `node_name` and the original exception (`__cause__`) or the offending result. |
+| `ParallelRegionError` | Parallel-region build failures: pairing, non-convergent branches, external injection, unreachable end, nesting, overlap, or `outputs` referencing the start / body nodes. |
 | `VizDependencyError` | A rendered diagram suffix was requested without the optional `mermaidx` dependency; install `con_dag[viz]`. |
 
 All exceptions inherit from `ConDagError`.
@@ -460,12 +509,14 @@ All exceptions inherit from `ConDagError`.
 - Skipped nodes are not called and not added to the context; skips cascade to downstream `_input_` and `_require_` dependencies. Skipping is not a failure.
 - A node terminated by either `_stop_` source is **terminated**: it has executed and its payload remains in the context, but its `_input_` / `_require_` downstream is skipped (cascading, no escape hatch). `_when_` references are unaffected.
 - Every node result is normalized to `(payload, stop)`; `_res_`/`_stop_` never leak into the context, downstream parameters, `_when_`, or `run()` results.
+- A parallel region is sunk as a whole when the outer loop reaches its `start`: the start runs once, the body is executed once per partition (serially, with threads or with processes), `gather` collects one list per `_input_` parameter and then the outer serial loop continues from `gather`. Body nodes and the end node are never executed a second time by the outer loop.
+- If a region start is skipped (`_when_` falsy, hard dependency blocked or its own `_stop_` fired), the whole region cascades to skip, a single `DEBUG` line is logged, and nothing is written to the context.
 - The first execution exception terminates the whole workflow (fail-fast). No retries, no recovery, no partial results.
 - `run()` returns a `{node_name: result}` mapping (skipped nodes absent) — or the `outputs` subset declared in YAML.
 
 ## Non-goals
 
-- Parallel execution (threads/processes)
+- Nested parallel regions, custom splitters, and parallelism across regions (regions still run one at a time)
 - Retries, timeouts, caching, resumable runs
 - Expression DSL, loops (for-each / while), sub-workflows, multiple outputs per node
 - CLI and UI
@@ -484,7 +535,8 @@ YAML ──OmegaConf.load──▶ node configs ──hydra.utils.instantiate (+
 |---|---|
 | `config.py` | YAML loading, node parsing, `_partial_: true` injection, signature validation |
 | `graph.py` | DAG construction, static validation, topological order |
-| `engine.py` | Serial execution loop, `_input_` injection, `_require_` gating, conditional skip, producer-side termination, fail-fast |
+| `engine.py` | Serial execution loop, `_input_` injection, `_require_` gating, conditional skip, producer-side termination, parallel-region sinking, fail-fast |
+| `parallel.py` | Region endpoints (`parallel` / `gather`), `RegionSpec` + `body_task`, task executors, `SKIPPED` sentinel |
 | `ops.py` | Built-in glue operators (`con_dag.ops`) |
 | `viz.py` | Mermaid text generation and optional diagram rendering |
 | `errors.py` | Exception types |

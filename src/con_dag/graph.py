@@ -1,7 +1,7 @@
 """dag-construction：从节点配置构建 networkx DAG，并在构图阶段完成静态校验。
 
-构图阶段一次性暴露所有静态错误（引用不存在、同名冲突、依赖环、outputs 未知），
-进入执行前不再做静态检查。
+构图阶段一次性暴露所有静态错误（引用不存在、同名冲突、依赖环、outputs 未知、
+并行区域不收敛/不闭合/嵌套/重叠），进入执行前不再做静态检查。
 """
 
 from __future__ import annotations
@@ -11,7 +11,8 @@ from typing import Iterable
 import networkx as nx
 
 from .config import Node
-from .errors import ConfigError, GraphError
+from .errors import ConfigError, GraphError, ParallelRegionError
+from .parallel import RegionPlan, RegionSpec, is_gather, is_parallel_start
 
 
 def build_graph(nodes: dict[str, Node]) -> nx.MultiDiGraph:
@@ -52,6 +53,151 @@ def validate_graph(
 def topological_order(graph: nx.MultiDiGraph) -> list[str]:
     """返回满足依赖约束的节点名序列。"""
     return list(nx.topological_sort(graph))
+
+
+def find_parallel_regions(
+    nodes: dict[str, Node],
+    graph: nx.MultiDiGraph,
+    outputs: Iterable[str] | None = None,
+    base_dir: str | None = None,
+) -> dict[str, RegionPlan]:
+    """识别全部并行区域并返回 ``起点名 → RegionPlan``。
+
+    每个区域用双向截断差集校验收敛：
+
+    ``F = descendants(S) - descendants(G) - {G}``、
+    ``B = ancestors(G) - ancestors(S) - {S}``、
+    ``R = F ∩ B``；``F - B`` / ``B - F`` 非空即拒绝。同时对区域做结构约束
+    （禁嵌套、终点单一认领、区域两两不重叠）并校验 ``outputs`` 引用限制。
+    """
+    starts = [
+        name for name in topological_order(graph) if is_parallel_start(nodes[name])
+    ]
+    plans: dict[str, RegionPlan] = {}
+    claimed_ends: dict[str, str] = {}
+    body_owners: dict[str, str] = {}
+
+    for start in starts:
+        plan = _build_region_plan(start, nodes, graph, base_dir)
+
+        owner = claimed_ends.get(plan.end_name)
+        if owner is not None:
+            raise ParallelRegionError(
+                f"并行区域终点 '{plan.end_name}' 已被起点 '{owner}' 认领，"
+                f"起点 '{start}' 不能重复认领"
+            )
+        claimed_ends[plan.end_name] = start
+
+        overlap = sorted(set(plan.body_names) & set(body_owners))
+        if overlap:
+            raise ParallelRegionError(
+                f"并行区域 '{start}' 与 '{body_owners[overlap[0]]}' 的 body 重叠，"
+                "涉及节点: " + ", ".join(f"'{name}'" for name in overlap)
+            )
+        for body_name in plan.body_names:
+            body_owners[body_name] = start
+
+        plans[start] = plan
+
+    if outputs is not None:
+        _validate_region_outputs(plans, outputs)
+    return plans
+
+
+def _build_region_plan(
+    start: str,
+    nodes: dict[str, Node],
+    graph: nx.MultiDiGraph,
+    base_dir: str | None,
+) -> RegionPlan:
+    end = nodes[start].region_end
+    if not isinstance(end, str) or end not in nodes:
+        raise ParallelRegionError(
+            f"并行区域起点 '{start}' 的 'end' 指向不存在的节点 {end!r}"
+        )
+    if not is_gather(nodes[end]):
+        raise ParallelRegionError(
+            f"并行区域起点 '{start}' 的 'end' 必须指向 gather 节点，'{end}' 不是"
+        )
+
+    gather_node = nodes[end]
+    for param, upstream in gather_node.inputs.items():
+        if upstream == start:
+            raise ConfigError(
+                f"并行区域终点 '{end}' 不得直接以起点 '{start}' 为输入"
+                f"（形参 '{param}'）；请引用 body 节点"
+            )
+
+    descendants_start = nx.descendants(graph, start)
+    if end not in descendants_start:
+        raise ParallelRegionError(
+            f"并行区域终点 '{end}' 从起点 '{start}' 不可达"
+        )
+
+    forward = descendants_start - nx.descendants(graph, end) - {end}
+    backward = nx.ancestors(graph, end) - nx.ancestors(graph, start) - {start}
+    forward_only = forward - backward
+    backward_only = backward - forward
+
+    if forward_only:
+        raise ParallelRegionError(
+            f"并行区域 '{start}' → '{end}' 存在发散分支（起点可达但不通向终点）: "
+            + ", ".join(f"'{name}'" for name in sorted(forward_only))
+        )
+    if backward_only:
+        raise ParallelRegionError(
+            f"并行区域 '{start}' → '{end}' 存在外部注入节点（通向终点但不从起点可达）: "
+            + ", ".join(f"'{name}'" for name in sorted(backward_only))
+        )
+
+    body = forward & backward
+    if not body:
+        raise ParallelRegionError(
+            f"并行区域 '{start}' → '{end}' 的 body 为空（起点与终点之间没有节点）"
+        )
+
+    nested = sorted(
+        name
+        for name in body
+        if is_parallel_start(nodes[name]) or is_gather(nodes[name])
+    )
+    if nested:
+        raise ParallelRegionError(
+            f"不支持嵌套并行区域：区域 '{start}' 的 body 中出现端点节点 "
+            + ", ".join(f"'{name}'" for name in nested)
+        )
+
+    body_names = tuple(name for name in topological_order(graph) if name in body)
+    egress_names = tuple(dict.fromkeys(gather_node.inputs.values()))
+    region_spec = RegionSpec(
+        start_name=start,
+        egress_names=egress_names,
+        body=tuple(nodes[name].to_spec() for name in body_names),
+        base_dir=base_dir,
+    )
+    return RegionPlan(
+        start_name=start,
+        end_name=end,
+        body_names=body_names,
+        egress_names=egress_names,
+        region_spec=region_spec,
+        executor=nodes[start].executor,
+    )
+
+
+def _validate_region_outputs(
+    plans: dict[str, RegionPlan],
+    outputs: Iterable[str],
+) -> None:
+    for plan in plans.values():
+        forbidden = {plan.start_name, *plan.body_names}
+        bad = [name for name in outputs if name in forbidden]
+        if bad:
+            raise ParallelRegionError(
+                f"outputs 只能引用区域外节点或 gather 终点 '{plan.end_name}'，"
+                f"不能引用并行区域 '{plan.start_name}' 的起点或 body 节点: "
+                + ", ".join(f"'{name}'" for name in bad)
+            )
 
 
 def _validate_input_references(nodes: dict[str, Node]) -> None:
